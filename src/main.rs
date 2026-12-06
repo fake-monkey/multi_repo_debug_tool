@@ -8,6 +8,7 @@ mod compile_commands;
 mod conan_executor;
 mod conanfile;
 mod config;
+#[deprecated(note = "运行时 DLL 由各项目部署，此模块仅供联调对照")]
 mod dll_copy_util;
 mod each_repo_command;
 mod repo;
@@ -34,6 +35,8 @@ use diag_trace::{cli_support, err_loc, LocContextExt};
 type HashType = u64;
 type SharedError = std::sync::Arc<dyn StdError + Send + Sync + 'static>;
 
+#[deprecated(note = "运行时 DLL 由各项目部署，此步骤仅供联调对照")]
+#[allow(dead_code, deprecated)]
 fn copy_dll(all_deps: &[String], file_config: &FileConfig) -> anyhow::Result<()> {
     if !file_config.is_visual_studio_generator(&file_config.executable.identification_name)? {
         info!("Skipping DLL copy because the executable does not use a Visual Studio generator.");
@@ -259,10 +262,11 @@ fn run(cli_args: &RunArgs) -> anyhow::Result<()> {
     copy_compile_commands_res?;
     merge_sln_res?;
 
-    copy_dll(
-        &runtime_ctx.dependency_topological_info.sorted_names,
-        &runtime_ctx,
-    )?;
+    // 默认由项目部署运行时 DLL。联调对照时可取消下面的注释。
+    // copy_dll(
+    //     &runtime_ctx.dependency_topological_info.sorted_names,
+    //     &runtime_ctx,
+    // )?;
 
     Ok(())
 }
