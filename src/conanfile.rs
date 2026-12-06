@@ -243,55 +243,6 @@ pub fn build_dependency_graph_and_topological_sort(
     })
 }
 
-pub fn check_graph_equal(graph1: &DiGraph<String, ()>, graph2: &DiGraph<String, ()>) -> bool {
-    if graph1.node_count() != graph2.node_count() {
-        return false;
-    }
-
-    // 为 graph2 构建节点名称到索引的映射
-    let mut graph2_node_map: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
-    for idx in graph2.node_indices() {
-        if let Some(name) = graph2.node_weight(idx) {
-            graph2_node_map.insert(name.clone(), idx);
-        }
-    }
-
-    // 对 graph1 中的每个节点进行检查
-    for node_idx in graph1.node_indices() {
-        let node_name = match graph1.node_weight(node_idx) {
-            Some(name) => name.clone(),
-            None => return false,
-        };
-
-        // 在 graph2 中查找同名节点
-        let node_idx2 = match graph2_node_map.get(&node_name) {
-            Some(&idx) => idx,
-            None => return false, // graph2 中没有这个节点
-        };
-
-        // 获取 graph1 中该节点能直接到达的所有节点
-        let mut neighbors1: Vec<String> = graph1
-            .neighbors(node_idx)
-            .filter_map(|idx| graph1.node_weight(idx).cloned())
-            .collect();
-        neighbors1.sort();
-
-        // 获取 graph2 中该节点能直接到达的所有节点
-        let mut neighbors2: Vec<String> = graph2
-            .neighbors(node_idx2)
-            .filter_map(|idx| graph2.node_weight(idx).cloned())
-            .collect();
-        neighbors2.sort();
-
-        // 比较直接邻接节点是否相同
-        if neighbors1 != neighbors2 {
-            return false;
-        }
-    }
-
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

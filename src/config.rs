@@ -58,10 +58,6 @@ pub struct InterruptRepoCache {
     /// 可直接访问的cmake包配置文件所在目录
     pub cmake_pkg_config_dir: PathBuf,
 
-    /// Git合并分支信息
-    pub last_local_branch: String, // 上次同步时的本地分支
-    pub last_sync_branch: String, // 上次使用的同步分支
-
     pub task_fingerprints: HashMap<String, serde_json::Value>,
 }
 
@@ -96,8 +92,6 @@ pub struct InterruptCache {
     pub interrupt_repo_cache: HashMap<String, RefCell<InterruptRepoCache>>,
     // 第一层是任务，第二层是仓库名称
     pub completed_tasks: HashMap<String, HashSet<String>>,
-    /// 全局历史同步分支（不区分仓库，最近优先）
-    pub sync_branch_history: RefCell<Vec<String>>,
 }
 
 /// 文件参数 - 需要持久化到JSON文件中
@@ -126,8 +120,6 @@ pub struct FileConfig {
     #[serde(default)]
     pub cmake_build_parallel: CMakeBuildParallel,
 
-    #[serde(skip)]
-    pub enable_merge: bool,
     #[serde(skip)]
     pub need_conan_install: bool,
     #[serde(skip)]
@@ -370,7 +362,6 @@ impl FileConfig {
     pub fn update_cli_param(&mut self, cli_args: &RunArgs) -> anyhow::Result<()> {
         let full_path_map = self.build_full_path_map();
         {
-            self.enable_merge = cli_args.enable_merge;
             self.need_conan_install = cli_args.conan || cli_args.conan_update;
             self.need_conan_install_update = cli_args.conan_update;
         }
@@ -569,11 +560,6 @@ impl FileConfig {
     pub fn clear_progress_data(&mut self) {
         let interrupt_cache = &mut self.interrupt_cache;
         interrupt_cache.completed_tasks.clear();
-    }
-
-    pub fn clear_specific_progress(&mut self, task_id: &str) {
-        let interrupt_cache = &mut self.interrupt_cache;
-        interrupt_cache.completed_tasks.remove(task_id);
     }
 }
 

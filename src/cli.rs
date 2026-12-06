@@ -98,13 +98,9 @@ pub struct RunArgs {
 
     #[arg(
         long = "check",
-        help = "Validate topology and print repository branch info only (skip merge/build steps)"
+        help = "Validate topology and print repository branch info only"
     )]
     pub check_only: bool,
-
-    /// 是否进入分支合并流程
-    #[arg(long = "merge", help = "Enable branch merge process")]
-    pub enable_merge: bool,
 
     #[arg(long = "conan", help = "Execute Conan install step")]
     pub conan: bool,

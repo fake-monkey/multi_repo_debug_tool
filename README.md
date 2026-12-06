@@ -73,7 +73,7 @@ repo_debug -c .\multi_repo_debug_param.json config --add D:\projects\lib_a D:\pr
 3. 检查分支状态  
 先检查当前参与仓库是否位于预期分支：
 ```bash
-repo_debug -c .\multi_repo_debug_param.json --check-branch
+repo_debug -c .\multi_repo_debug_param.json --check
 ```
 若发现分支不符合预期，请先在对应仓库切换到正确分支，再继续后续步骤。  
 可使用 `repo_debug each --switch-remote origin/<branch>` 快速批量切换到目标分支。
@@ -109,13 +109,7 @@ repo_debug -c .\multi_repo_debug_param.json each --switch-remote origin/main
 repo_debug -c .\multi_repo_debug_param.json --conan-update
 ```
 
-### 3.4 开发分支长期演进后同步主线并构建
-
-```bash
-repo_debug -c .\multi_repo_debug_param.json --merge --conan-update
-```
-
-### 3.5 调整调试仓库和构建类型
+### 3.4 调整调试仓库和构建类型
 
 先更新配置，再执行主流程：
 
@@ -124,7 +118,7 @@ repo_debug -c .\multi_repo_debug_param.json config --build-type Debug --add lib_
 repo_debug -c .\multi_repo_debug_param.json
 ```
 
-### 3.6 从中断点继续执行
+### 3.5 从中断点继续执行
 
 建议按上键恢复上一次命令，并在末尾追加 `--continue`：
 
@@ -211,8 +205,7 @@ repo_debug [OPTIONS]
 
 常用参数：
 - `-c, --config-file <PATH>`: 指定配置文件
-- `--check-branch`: 只打印参与仓库分支信息后退出
-- `--merge`: 启用 Git merge 任务
+- `--check`: 只打印参与仓库分支信息后退出
 - `--conan`: 执行 Conan install（按需增量）
 - `--conan-update`: Conan install 且强制带 `--update`
 - `--cmake [PATH ...]`: 对全部或指定仓库执行 CMake configure

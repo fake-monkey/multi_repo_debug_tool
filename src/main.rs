@@ -23,7 +23,6 @@ use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::task::TaskMeta;
 use cli::{Cli, ConfigCommand, RepoCommand, RunArgs};
 use cmake_build_install::BuildInstallTask;
 use cmake_configure::CMakeConfigureTask;
@@ -31,7 +30,6 @@ use compile_commands::CompileCommandsTask;
 use conan_executor::ConanInstallTask;
 use config::FileConfig;
 use diag_trace::{cli_support, err_loc, LocContextExt};
-use repo::GitMergeTask;
 
 type HashType = u64;
 type SharedError = std::sync::Arc<dyn StdError + Send + Sync + 'static>;
@@ -164,7 +162,6 @@ fn print_debug_config_participation(
     }
 }
 
-impl_variadic_task_runner!(&mut FileConfig, &GitMergeTask,);
 impl_variadic_task_runner!(&mut FileConfig, &ConanInstallTask,);
 impl_variadic_task_runner!(&mut FileConfig, &CMakeConfigureTask, &BuildInstallTask,);
 impl_variadic_task_runner!(&mut FileConfig, &CompileCommandsTask,);
@@ -214,42 +211,13 @@ fn run(cli_args: &RunArgs) -> anyhow::Result<()> {
     let mut runtime_ctx = prepare_runtime_ctx(cli_args)?;
     let topological_info = build_and_print_topology(&runtime_ctx)?;
 
-    let git_merge_task = GitMergeTask {};
-
-    if !cli_args.is_continue {
-        if !cli_args.check_only {
-            runtime_ctx.clear_progress_data();
-        } else if cli_args.enable_merge {
-            // 仅查看分支名时，不清除其他的进度数据，以便下次继续使用
-            runtime_ctx.clear_specific_progress(git_merge_task.id());
-        }
+    if !cli_args.is_continue && !cli_args.check_only {
+        runtime_ctx.clear_progress_data();
     }
     runtime_ctx.update_cli_param(cli_args)?;
     // 这里必须保存一次，以防后续步骤失败或跳过时，设置参数仍然可以起作用
     runtime_ctx.save_file_config()?;
     runtime_ctx.save_interrupt_cache()?;
-
-    if runtime_ctx.enable_merge {
-        task::run_all(
-            &mut (&mut runtime_ctx, &git_merge_task),
-            &topological_info.sorted_names,
-        )?;
-
-        let new_topological_graph = {
-            let file_config = &runtime_ctx;
-            // 重新拓扑排序依赖并生成构建顺序
-            conanfile::build_dependency_graph_and_topological_sort(
-                &runtime_ctx.executable.identification_name,
-                file_config,
-                &runtime_ctx.debug_repo_names,
-            )?
-            .graph
-        };
-
-        if !conanfile::check_graph_equal(&topological_info.graph, &new_topological_graph) {
-            return err_loc!("Dependency graph changed after git merge. Please re-run the tool.");
-        }
-    }
 
     if cli_args.check_only {
         return Ok(());

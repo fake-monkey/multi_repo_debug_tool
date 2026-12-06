@@ -71,7 +71,7 @@ where
     Ok(())
 }
 
-/// `each` 子命令：配置与拓扑与主流程一致，但不执行 Conan/CMake/merge sln；不按 `--merge` 跑合并任务。
+/// `each` 子命令：配置与拓扑与主流程一致，但不执行 Conan/CMake/merge sln。
 pub(crate) fn run(cli_args: &RunArgs, each_cmd: &EachCommand) -> anyhow::Result<()> {
     let switch_remote = each_cmd.switch_remote.as_deref();
     let force = each_cmd.force;

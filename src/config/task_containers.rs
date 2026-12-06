@@ -3,7 +3,6 @@ use crate::cmake_build_install::{BuildInstallInput, BuildInstallOutput, BuildIns
 use crate::cmake_configure::{CMakeConfigureInput, CMakeConfigureOutput, CMakeConfigureTask};
 use crate::compile_commands::{CompileCommandsInput, CompileCommandsTask};
 use crate::conan_executor::{ConanInstallInput, ConanInstallOutput, ConanInstallTask};
-use crate::repo;
 use crate::task::{
     DataContainer, DataContainerBase, FingerprintProvider, IncrementalDataContainer,
 };
@@ -68,47 +67,6 @@ impl FingerprintProvider for FileConfig {
             .borrow_mut()
             .task_fingerprints
             .insert(task_id.to_string(), fingerprint);
-        Ok(())
-    }
-}
-
-impl DataContainer<repo::GitMergeTask> for FileConfig {
-    fn get_input(&self, name: &str, _task_id: &str) -> anyhow::Result<repo::GitMergeInput> {
-        let cache = self.get_interrupt_repo_cache(name)?;
-
-        let cache_borrow = cache.borrow();
-        let sync_history = self.interrupt_cache.sync_branch_history.borrow().clone();
-        Ok(repo::GitMergeInput {
-            repo_path: cache_borrow.repo_dir.clone(),
-            last_local_branch: cache_borrow.last_local_branch.clone(),
-            last_sync_branch: cache_borrow.last_sync_branch.clone(),
-            sync_branch_history: sync_history,
-        })
-    }
-
-    fn save_output(
-        &mut self,
-        repo_name: &str,
-        _task_id: &str,
-        output: repo::GitMergeOutput,
-    ) -> anyhow::Result<()> {
-        let cache = self.get_interrupt_repo_cache(repo_name)?;
-        let cache_mut = &mut *cache.borrow_mut();
-
-        // 更新仓库管特定的缓存信息
-        cache_mut.last_local_branch = output.current_local_branch.clone();
-        cache_mut.last_sync_branch = output.current_sync_branch.clone();
-
-        // 更新全局历史记录
-        let mut history = self.interrupt_cache.sync_branch_history.borrow_mut();
-        let branch = &output.current_sync_branch;
-        // 避免重复
-        if let Some(pos) = history.iter().position(|b| b == branch) {
-            history.remove(pos);
-        }
-        history.insert(0, branch.clone());
-        history.truncate(10); // 最多保留10条
-
         Ok(())
     }
 }
