@@ -7,7 +7,7 @@ use crate::{
     },
     task::{CoreTask, TaskMeta},
 };
-use diag_trace::{self as diag, anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{self as diag, anyhow_loc, err_loc, loc_context, LocContextExt};
 use log::{debug, info, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
@@ -286,6 +286,10 @@ fn build_with_auto_fix(
 }
 
 /// Remove stale ignored install artifacts without touching other working-tree files.
+#[loc_context(format!(
+    "Failed to clean Git-ignored files from install directory '{}'",
+    install_prefix.display()
+))]
 fn clean_ignored_install_files(
     repo_path: &Path,
     install_prefix: &Path,
@@ -294,11 +298,9 @@ fn clean_ignored_install_files(
     let install_dir = match install_prefix.canonicalize() {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_loc_context(|| "Failed to resolve install directory"),
+        Err(error) => return Err(error.into()),
     };
-    let repo_dir = repo_path
-        .canonicalize()
-        .with_loc_context(|| "Failed to resolve repository directory")?;
+    let repo_dir = repo_path.canonicalize()?;
     let relative = install_dir
         .strip_prefix(&repo_dir)
         .with_loc_context(|| "Install directory is outside the repository")?;
@@ -306,9 +308,7 @@ fn clean_ignored_install_files(
         return err_loc!("Install directory is the repository root");
     }
 
-    let build_dir = binary_dir
-        .canonicalize()
-        .with_loc_context(|| "Failed to resolve CMake build directory")?;
+    let build_dir = binary_dir.canonicalize()?;
     if build_dir.starts_with(&install_dir) {
         return err_loc!("Cleaning the install directory could remove CMake build files");
     }
@@ -323,8 +323,7 @@ fn clean_ignored_install_files(
     command
         .args(["--literal-pathspecs", "clean", "-fX", "--", &pathspec])
         .current_dir(repo_path);
-    diag::command_execution::execute_and_print_output_if_debug(&mut command)
-        .with_loc_context(|| "Failed to clean Git-ignored install files")?;
+    diag::command_execution::execute_and_print_output_if_debug(&mut command)?;
     Ok(())
 }
 
@@ -371,10 +370,7 @@ fn build_and_install(
             &repo_config.install_prefix,
             &repo_config.cmake_binary_dir,
         ) {
-            warn!(
-                "Continuing installation after cleanup failed for '{}': {error:#}",
-                repo_config.install_prefix.display()
-            );
+            warn!("Continuing installation: {error:#}");
         }
         cmake_install(&cpp_build_config, &repo_path, &rel_binary_prefix)?;
         supplement_other_cmake_config(&repo_config.cmake_binary_dir, &repo_config.build_config)?;
