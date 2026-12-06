@@ -8,7 +8,7 @@ use crate::{
     task::{CoreTask, TaskMeta},
 };
 use diag_trace::{self as diag, anyhow_loc, err_loc, LocContextExt};
-use log::{debug, info};
+use log::{debug, info, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -285,6 +285,49 @@ fn build_with_auto_fix(
     }
 }
 
+/// Remove stale ignored install artifacts without touching other working-tree files.
+fn clean_ignored_install_files(
+    repo_path: &Path,
+    install_prefix: &Path,
+    binary_dir: &Path,
+) -> anyhow::Result<()> {
+    let install_dir = match install_prefix.canonicalize() {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_loc_context(|| "Failed to resolve install directory"),
+    };
+    let repo_dir = repo_path
+        .canonicalize()
+        .with_loc_context(|| "Failed to resolve repository directory")?;
+    let relative = install_dir
+        .strip_prefix(&repo_dir)
+        .with_loc_context(|| "Install directory is outside the repository")?;
+    if relative.as_os_str().is_empty() {
+        return err_loc!("Install directory is the repository root");
+    }
+
+    let build_dir = binary_dir
+        .canonicalize()
+        .with_loc_context(|| "Failed to resolve CMake build directory")?;
+    if build_dir.starts_with(&install_dir) {
+        return err_loc!("Cleaning the install directory could remove CMake build files");
+    }
+
+    // Git uses slash-separated pathspecs, even on Windows. Literal matching
+    // keeps special characters in directory names from broadening the cleanup.
+    let pathspec = relative
+        .to_str()
+        .ok_or_else(|| anyhow_loc!("Install directory is not a UTF-8 path"))?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["--literal-pathspecs", "clean", "-fX", "--", &pathspec])
+        .current_dir(repo_path);
+    diag::command_execution::execute_and_print_output_if_debug(&mut command)
+        .with_loc_context(|| "Failed to clean Git-ignored install files")?;
+    Ok(())
+}
+
 fn build_and_install(
     repo_config: &BuildInstallInput,
     ms_build_path: &Result<PathBuf, SharedError>,
@@ -322,6 +365,16 @@ fn build_and_install(
                     format!("CMake install failed in directory '{}'", work_dir.display())
                 })?;
             Ok(())
+        }
+        if let Err(error) = clean_ignored_install_files(
+            repo_path,
+            &repo_config.install_prefix,
+            &repo_config.cmake_binary_dir,
+        ) {
+            warn!(
+                "Continuing installation after cleanup failed for '{}': {error:#}",
+                repo_config.install_prefix.display()
+            );
         }
         cmake_install(&cpp_build_config, &repo_path, &rel_binary_prefix)?;
         supplement_other_cmake_config(&repo_config.cmake_binary_dir, &repo_config.build_config)?;
@@ -418,6 +471,44 @@ mod tests {
         cmd.get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn install_cleanup_only_deletes_ignored_files_inside_the_prefix() {
+        let repo = std::env::temp_dir().join(format!("repo_debug_clean_{}", uuid::Uuid::new_v4()));
+        let prefix = repo.join("out/install");
+        let binary = repo.join("build");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&binary).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+        };
+        git(&["init", "--quiet"]);
+        fs::write(repo.join(".gitignore"), "*.stale\n").unwrap();
+        fs::write(prefix.join("tracked.stale"), "").unwrap();
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,out/install/tracked.stale",
+        ]);
+        fs::write(prefix.join("remove.stale"), "").unwrap();
+        fs::write(prefix.join("keep.txt"), "").unwrap();
+        fs::write(repo.join("outside.stale"), "").unwrap();
+
+        assert!(clean_ignored_install_files(&repo, &repo, &binary).is_err());
+        assert!(clean_ignored_install_files(&repo, &prefix, &prefix).is_err());
+        clean_ignored_install_files(&repo, &prefix, &binary).unwrap();
+        assert!(!prefix.join("remove.stale").exists());
+        assert!(prefix.join("tracked.stale").exists());
+        assert!(prefix.join("keep.txt").exists());
+        assert!(repo.join("outside.stale").exists());
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
