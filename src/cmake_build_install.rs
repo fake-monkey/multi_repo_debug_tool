@@ -1,3 +1,4 @@
+use crate::cmake_configure::CMakePackageConfig;
 use crate::SharedError;
 use crate::{
     build_fix::{
@@ -60,51 +61,54 @@ impl<'de> Deserialize<'de> for CMakeBuildParallel {
     }
 }
 
-fn find_cmake_config_dir(install_prefix: &Path, pkg_name: &str) -> anyhow::Result<PathBuf> {
-    let pkg_lower = pkg_name.to_lowercase();
-    let mut fallback: Option<std::path::PathBuf> = None;
-    for entry in WalkDir::new(install_prefix)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_cmake = path
-            .extension()
-            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("cmake"))
-            .unwrap_or(false);
-        if !is_cmake {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if name.contains(&pkg_lower) {
-            let parent = path.parent().map(|p| p.to_path_buf());
-            if name.contains("config") {
-                return Ok(parent.unwrap_or_default());
-            }
-            if fallback.is_none() {
-                fallback = parent;
-            }
-        }
+/// Discover the package entry points exported into this repository's install prefix.
+fn discover_cmake_packages(
+    install_prefix: &Path,
+) -> anyhow::Result<Vec<CMakePackageConfig>> {
+    if !install_prefix.is_dir() {
+        return err_loc!(
+            "CMake install directory is unavailable: '{}'",
+            install_prefix.display()
+        );
     }
-    fallback.ok_or_else(|| {
-        anyhow_loc!(
-            "No suitable CMake config directory found for package: {}",
-            pkg_name
-        )
-    })
+
+    let mut packages = Vec::new();
+    for entry in WalkDir::new(install_prefix) {
+        let entry = entry.with_loc_context(|| {
+            format!("Failed to scan CMake install directory '{}'", install_prefix.display())
+        })?;
+        let file_type = entry.file_type();
+        let is_file = file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
+        if !is_file {
+            continue;
+        }
+        let Some(file_name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(name) = file_name
+            .strip_suffix("Config.cmake")
+            .or_else(|| file_name.strip_suffix("-config.cmake"))
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let directory = entry.path().parent().ok_or_else(|| {
+            anyhow_loc!("Missing parent directory for '{}'", entry.path().display())
+        })?;
+        packages.push(CMakePackageConfig {
+            name: name.to_owned(),
+            directory: directory.to_path_buf(),
+        });
+    }
+    packages.sort();
+    packages.dedup();
+    Ok(packages)
 }
 
 pub struct BuildInstallInput {
     pub repo_path: PathBuf,
     pub build_config: String,
     pub need_install: bool,
-    pub cmake_pkg_name: String,
     pub install_prefix: PathBuf,
     pub cmake_binary_dir: PathBuf,
     pub build_parallel: CMakeBuildParallel,
@@ -197,7 +201,7 @@ fn supplement_other_cmake_config(build_path: &Path, build_config: &str) -> anyho
 }
 
 pub struct BuildInstallOutput {
-    pub cmake_pkg_config_dir: Option<PathBuf>,
+    pub cmake_packages: Vec<CMakePackageConfig>,
 }
 
 fn build_with_auto_fix(
@@ -299,7 +303,7 @@ fn build_and_install(
         vs_dev_env,
     )?;
 
-    let pkg_cmake_file_dir = if repo_config.need_install {
+    let cmake_packages = if repo_config.need_install {
         let cpp_build_config = &repo_config.build_config;
         fn cmake_install(
             cpp_build_config: &str,
@@ -321,13 +325,11 @@ fn build_and_install(
         }
         cmake_install(&cpp_build_config, &repo_path, &rel_binary_prefix)?;
         supplement_other_cmake_config(&repo_config.cmake_binary_dir, &repo_config.build_config)?;
-        find_cmake_config_dir(&repo_config.install_prefix, &repo_config.cmake_pkg_name).ok()
+        discover_cmake_packages(&repo_config.install_prefix)?
     } else {
-        None
+        Vec::new()
     };
-    Ok(BuildInstallOutput {
-        cmake_pkg_config_dir: pkg_cmake_file_dir,
-    })
+    Ok(BuildInstallOutput { cmake_packages })
 }
 
 fn get_ms_build_path() -> anyhow::Result<PathBuf> {
@@ -379,6 +381,7 @@ pub struct BuildInstallTask {
 }
 
 impl BuildInstallTask {
+
     pub fn new(vs_dev_env: Rc<crate::vs_dev_env::VsDevEnv>) -> Self {
         Self {
             ms_build_path: get_ms_build_path()
@@ -415,6 +418,30 @@ mod tests {
         cmd.get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn install_output_discovery_lists_only_package_entry_points() {
+        let prefix = std::env::temp_dir().join(format!("repo_debug_packages_{}", uuid::Uuid::new_v4()));
+        let package_dir = prefix.join("lib/cmake");
+        fs::create_dir_all(&package_dir).unwrap();
+        assert!(discover_cmake_packages(&prefix).unwrap().is_empty());
+        for file in [
+            "CodecConfig.cmake",
+            "widgets-config.cmake",
+            "CodecConfigVersion.cmake",
+            "CodecTargets.cmake",
+        ] {
+            fs::write(package_dir.join(file), "").unwrap();
+        }
+
+        let packages = discover_cmake_packages(&prefix).unwrap();
+        assert_eq!(
+            packages.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
+            ["Codec", "widgets"]
+        );
+        assert!(packages.iter().all(|package| package.directory == package_dir));
+        fs::remove_dir_all(&prefix).unwrap();
     }
 
     #[test]

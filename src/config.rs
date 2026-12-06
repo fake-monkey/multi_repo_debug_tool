@@ -2,14 +2,14 @@ mod task_containers;
 
 use crate::cli::RunArgs;
 use crate::cmake_build_install::CMakeBuildParallel;
-use crate::cmake_configure::{CMakeConfigureInfo, CMakeConfigureOutput, CMakeDependencyInfo};
+use crate::cmake_configure::{CMakeConfigureInfo, CMakeConfigureOutput, CMakePackageConfig};
 use crate::compile_commands::CompileCommandsConfig;
 use crate::conanfile::{DependencyQueryInput, DependencyTopologicalInfo};
 use crate::repo::{self};
 use crate::repo_config::RepoConfig;
 use crate::HashType;
 use diag_trace::{anyhow_loc, err_loc, LocContextExt};
-use log::{debug, info};
+use log::{debug, info, warn};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 use serde_json;
@@ -18,12 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn default_cmake_generator() -> String {
-    "Visual Studio".to_string()
-}
-
 #[derive(Deserialize, Serialize, Default)]
-#[serde(default)]
 pub struct InterruptRepoCache {
     #[serde(skip)]
     pub repo_dir: PathBuf,
@@ -42,26 +37,32 @@ pub struct InterruptRepoCache {
     #[serde(skip)]
     pub need_cmake_fresh: bool,
 
-    pub cmake_pkg_name: String,
+    /// Used to locate the generated solution, independently of the exported package names.
+    pub cmake_project_name: String,
 
     /// 可直接访问的cmake二进制目录
     pub cmake_binary_dir: PathBuf,
 
     /// 当前仓库最后一次 CMake configure 实际选中的 generator。
-    /// 旧缓存没有该字段时按历史行为视为 Visual Studio。
-    #[serde(default = "default_cmake_generator")]
     pub cmake_generator: String,
 
     /// 可直接访问的cmake install目录
     pub install_prefix: PathBuf,
 
-    /// 可直接访问的cmake包配置文件所在目录
-    pub cmake_pkg_config_dir: PathBuf,
+    pub cmake_packages: Vec<CMakePackageConfig>,
 
     pub task_fingerprints: HashMap<String, serde_json::Value>,
 }
 
 impl InterruptRepoCache {
+    fn set_cmake_packages(&mut self, mut packages: Vec<CMakePackageConfig>) -> anyhow::Result<()> {
+        for package in &mut packages {
+            package.directory = self.get_rel_path(&package.directory)?;
+        }
+        self.cmake_packages = packages;
+        Ok(())
+    }
+
     fn get_abs_path(&self, relative_path: &PathBuf) -> PathBuf {
         self.repo_dir.join(relative_path)
     }
@@ -87,7 +88,6 @@ impl InterruptRepoCache {
 }
 
 #[derive(Deserialize, Serialize, Default)]
-#[serde(default)]
 pub struct InterruptCache {
     pub interrupt_repo_cache: HashMap<String, RefCell<InterruptRepoCache>>,
     // 第一层是任务，第二层是仓库名称
@@ -188,24 +188,22 @@ fn derive_interrupt_cache_path(config_path: &Path) -> PathBuf {
         .join(cache_name)
 }
 
-fn load_interrupt_cache(cache_file_path: &Path) -> anyhow::Result<InterruptCache> {
-    if !cache_file_path.exists() {
-        return Ok(InterruptCache::default());
-    }
+fn load_interrupt_cache(cache_file_path: &Path) -> InterruptCache {
+    let content = match fs::read_to_string(cache_file_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return InterruptCache::default();
+        }
+        Err(error) => {
+            warn!("Ignoring unreadable interrupt cache '{}': {}", cache_file_path.display(), error);
+            return InterruptCache::default();
+        }
+    };
 
-    let cache_content = fs::read_to_string(cache_file_path).with_loc_context(|| {
-        format!(
-            "Failed to read interrupt cache {}",
-            cache_file_path.display()
-        )
-    })?;
-    let cache: InterruptCache = serde_json::from_str(&cache_content).with_loc_context(|| {
-        format!(
-            "Failed to deserialize interrupt cache {}",
-            cache_file_path.display()
-        )
-    })?;
-    Ok(cache)
+    serde_json::from_str(&content).unwrap_or_else(|error| {
+        warn!("Ignoring invalid interrupt cache '{}': {}", cache_file_path.display(), error);
+        InterruptCache::default()
+    })
 }
 
 fn convert_path_dir_to_conan_name(
@@ -499,15 +497,17 @@ impl FileConfig {
         })
     }
 
-    pub fn get_cmake_dependency_info(&self, name: &str) -> anyhow::Result<CMakeDependencyInfo> {
+    pub fn get_cmake_packages(&self, name: &str) -> anyhow::Result<Vec<CMakePackageConfig>> {
         let cache = self.get_interrupt_repo_cache(name)?;
-
-        Ok(CMakeDependencyInfo {
-            cmake_pkg_name: cache.borrow().cmake_pkg_name.clone(),
-            cmake_pkg_config_dir: cache
-                .borrow()
-                .get_abs_path(&cache.borrow().cmake_pkg_config_dir),
-        })
+        let cache = cache.borrow();
+        Ok(cache
+            .cmake_packages
+            .iter()
+            .map(|package| CMakePackageConfig {
+                name: package.name.clone(),
+                directory: cache.get_abs_path(&package.directory),
+            })
+            .collect())
     }
 
     pub fn set_cmake_executor_output(
@@ -520,7 +520,7 @@ impl FileConfig {
         let mut repo_cache = cache.borrow_mut();
         repo_cache.cmake_binary_dir = repo_cache.get_rel_path(&output.cmake_binary_dir)?;
         repo_cache.install_prefix = repo_cache.get_rel_path(&output.install_prefix)?;
-        repo_cache.cmake_pkg_name = output.cmake_pkg_name;
+        repo_cache.cmake_project_name = output.cmake_project_name;
         repo_cache.cmake_generator = output.cmake_generator;
         Ok(())
     }
@@ -536,12 +536,12 @@ impl FileConfig {
         let cache = self.get_interrupt_repo_cache(name)?;
 
         let repo_cache = cache.borrow();
-        if repo_cache.cmake_pkg_name.is_empty() {
-            return err_loc!("CMake package name is empty for repo: {}", name);
+        if repo_cache.cmake_project_name.is_empty() {
+            return err_loc!("CMake project name is empty for repo: {}", name);
         }
         let sln_path = repo_cache
             .get_abs_path(&repo_cache.cmake_binary_dir)
-            .join(format!("{}.sln", repo_cache.cmake_pkg_name));
+            .join(format!("{}.sln", repo_cache.cmake_project_name));
         Ok(sln_path)
     }
 
@@ -584,7 +584,7 @@ pub fn build_runtime_context(cli_args: &RunArgs) -> anyhow::Result<FileConfig> {
     let mut file_config =
         load_or_create_file_config(&config_file_path, cli_args.config_file.is_none())?;
     let interrupt_cache_file_path = derive_interrupt_cache_path(&config_file_path);
-    file_config.interrupt_cache = load_interrupt_cache(&interrupt_cache_file_path)?;
+    file_config.interrupt_cache = load_interrupt_cache(&interrupt_cache_file_path);
     file_config.work_dir = work_dir;
     file_config.self_file_path = config_file_path;
 
@@ -617,19 +617,34 @@ mod tests {
     const BASE_FILE_CONFIG_JSON_PREFIX: &str = r#"{"executable":{"url":"https://example.com/repo.git","conan_output_folder":"build/conan"},"possible_dependencies":[],"debug_repo_names":[],"config":"Debug","common_conan_options":[],"compile_commands_config":{}"#;
 
     #[test]
+    fn missing_or_invalid_interrupt_cache_starts_empty() {
+        let path = std::env::temp_dir().join(format!("repo_debug_cache_{}.json", uuid::Uuid::new_v4()));
+        assert!(load_interrupt_cache(&path).interrupt_repo_cache.is_empty());
+
+        let mut cache = InterruptCache::default();
+        cache.interrupt_repo_cache.insert("repo".into(), RefCell::new(InterruptRepoCache::default()));
+        cache.completed_tasks.insert("build_install".into(), HashSet::from(["repo".into()]));
+        let mut json = serde_json::to_value(cache).unwrap();
+        fs::write(&path, json.to_string()).unwrap();
+        assert!(load_interrupt_cache(&path).completed_tasks.contains_key("build_install"));
+
+        json["interrupt_repo_cache"]["repo"].as_object_mut().unwrap().remove("cmake_packages");
+        for content in [json.to_string(), "{".to_owned()] {
+            fs::write(&path, content).unwrap();
+            let cache = load_interrupt_cache(&path);
+            assert!(cache.interrupt_repo_cache.is_empty());
+            assert!(cache.completed_tasks.is_empty());
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn file_config_defaults_build_parallel_to_disabled_when_missing() {
         let config: FileConfig =
             serde_json::from_str(&format!("{}}}", BASE_FILE_CONFIG_JSON_PREFIX))
                 .expect("config without cmake_build_parallel should deserialize");
 
         assert_eq!(config.cmake_build_parallel, CMakeBuildParallel::Disabled);
-    }
-
-    #[test]
-    fn legacy_interrupt_repo_cache_defaults_to_visual_studio_generator() {
-        let cache: InterruptRepoCache = serde_json::from_str("{}").unwrap();
-
-        assert_eq!(cache.cmake_generator, "Visual Studio");
     }
 
     #[test]

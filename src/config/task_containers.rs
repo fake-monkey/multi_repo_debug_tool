@@ -30,7 +30,7 @@ impl DataContainerBase for FileConfig {
             .interrupt_cache
             .completed_tasks
             .get(task_id)
-            .map_or(false, |repo_names| repo_names.contains(repo_name)))
+            .is_some_and(|repo_names| repo_names.contains(repo_name)))
     }
 }
 
@@ -139,10 +139,10 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
             if !self.is_dependency_enabled_in_config(dep_name) {
                 continue;
             }
-            let dep_info = self.get_cmake_dependency_info(dep_name)?;
-            all_dep_info.push(dep_info);
+            all_dep_info.extend(self.get_cmake_packages(dep_name)?);
         }
 
+        all_dep_info.sort();
         let cmake_executor_info = self.get_cmake_executor_info(name)?;
         Ok(CMakeConfigureInput {
             repo_config: cmake_executor_info,
@@ -164,7 +164,6 @@ impl DataContainer<BuildInstallTask> for FileConfig {
             repo_path: repo_cache.repo_dir.clone(),
             build_config: self.config.clone(),
             need_install: name != self.executable.identification_name, // 可执行程序不安装，只构建
-            cmake_pkg_name: repo_cache.cmake_pkg_name.clone(),
             install_prefix: repo_cache.get_abs_path(&repo_cache.install_prefix),
             cmake_binary_dir: repo_cache.get_abs_path(&repo_cache.cmake_binary_dir),
             build_parallel: self.cmake_build_parallel.clone(),
@@ -179,12 +178,7 @@ impl DataContainer<BuildInstallTask> for FileConfig {
     ) -> anyhow::Result<()> {
         let cache = self.get_interrupt_repo_cache(name)?;
 
-        let mut repo_cache = cache.borrow_mut();
-        repo_cache.cmake_pkg_config_dir = match &output.cmake_pkg_config_dir {
-            Some(dir) => repo_cache.get_rel_path(dir)?,
-            None => PathBuf::new(),
-        };
-
+        cache.borrow_mut().set_cmake_packages(output.cmake_packages)?;
         Ok(())
     }
 }
@@ -233,7 +227,7 @@ mod tests {
         };
         let mut repo_cache = InterruptRepoCache::default();
         repo_cache.repo_dir = PathBuf::from("D:\\repo");
-        repo_cache.cmake_pkg_name = "pkg".to_string();
+        repo_cache.cmake_project_name = "pkg".to_string();
         repo_cache.install_prefix = PathBuf::from("install");
         repo_cache.cmake_binary_dir = PathBuf::from("build");
         file_config

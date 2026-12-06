@@ -154,7 +154,7 @@ fn prepare_dev_preset(
     build_config: &str,
     cmake_generator_keyword: &str,
     conan_toolchain_path: Option<&Path>,
-    dependencies: &[CMakeDependencyInfo],
+    dependencies: &[CMakePackageConfig],
 ) -> anyhow::Result<DevPresetUpdateResult> {
     let (mut presets, mut user_presets) = cmake_presets::parse_cmake_presets(&repo_path)?;
     prepare_base_preset_candidates(&mut presets, &user_presets)?;
@@ -279,7 +279,7 @@ fn update_dev_preset_from_base(
     build_config: &str,
     cmake_generator_keyword: &str,
     toolchain_file: Option<&Path>,
-    dependencies: &[CMakeDependencyInfo],
+    dependencies: &[CMakePackageConfig],
 ) -> anyhow::Result<DevPresetBaseUpdateResult> {
     let mut dev_preset = user_presets.configure_presets[dev_idx]
         .try_borrow_mut()
@@ -365,10 +365,20 @@ fn update_dev_preset_from_base(
         cache_var.remove(&key);
     }
 
-    for dependency in dependencies {
-        let dep_dir = convert_to_cmake_path(&dependency.cmake_pkg_config_dir)?;
-        let var_name = format!("{}_DIR", dependency.cmake_pkg_name);
-        cache_var.insert(var_name, dep_dir.into());
+    let mut package_dirs = std::collections::BTreeMap::new();
+    for package in dependencies {
+        let directory = convert_to_cmake_path(&package.directory)?;
+        if let Some(previous) = package_dirs.insert(&package.name, directory.clone()) {
+            if previous != directory {
+                return err_loc!(
+                    "CMake package '{}' is exported by both '{}' and '{}'",
+                    package.name, previous, directory
+                );
+            }
+        }
+    }
+    for (name, directory) in package_dirs {
+        cache_var.insert(format!("{}_DIR", name), directory.into());
     }
 
     Ok(DevPresetBaseUpdateResult {
@@ -446,9 +456,40 @@ fn find_based_preset(
     );
 }
 
+fn configure_fingerprint(
+    update_result: &DevPresetUpdateResult,
+    dependencies: &[CMakePackageConfig],
+    extra_cmake_options: &[String],
+    conan_toolchain_hash: crate::HashType,
+) -> CMakeConfigureFingerprint {
+    // Package names determine which cached CMake bindings must be cleared.
+    // Their directories are already represented in the generated preset hash.
+    let new_injection_repo_names = dependencies
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect::<BTreeSet<_>>();
+
+    let mut executing_cmake_hasher = update_result.new_cmake_user_presets_hasher.clone();
+    extra_cmake_options.hash(&mut executing_cmake_hasher);
+    let executing_cmake_hash = executing_cmake_hasher.finish();
+
+    let mut executing_fresh_hasher = DefaultHasher::new();
+    new_injection_repo_names.hash(&mut executing_fresh_hasher);
+    update_result
+        .cmake_generator
+        .hash(&mut executing_fresh_hasher);
+    let executing_fresh_hash = executing_fresh_hasher.finish();
+
+    CMakeConfigureFingerprint {
+        executing_cmake_hash,
+        executing_fresh_hash,
+        conan_toolchain_hash,
+    }
+}
+
 fn cmake_configure(
     repo_config: &CMakeConfigureInfo,
-    dependencies: &[CMakeDependencyInfo],
+    dependencies: &[CMakePackageConfig],
     last_fingerprint: &anyhow::Result<CMakeConfigureFingerprint>,
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
 ) -> anyhow::Result<(CMakeConfigureOutput, CMakeConfigureFingerprint)> {
@@ -463,28 +504,17 @@ fn cmake_configure(
     )?;
 
     let dev_preset_name = &update_result.dev_preset_name;
-    let new_injection_repo_names = dependencies
-        .iter()
-        .map(|d| d.cmake_pkg_name.clone())
-        .collect::<BTreeSet<String>>();
-
-    let mut executing_cmake_hasher = update_result.new_cmake_user_presets_hasher;
-    repo_config
-        .extra_cmake_options
-        .hash(&mut executing_cmake_hasher);
-    let executing_cmake_hash = executing_cmake_hasher.finish();
-
-    let mut executing_fresh_hasher = DefaultHasher::new();
-    new_injection_repo_names.hash(&mut executing_fresh_hasher);
-    update_result
-        .cmake_generator
-        .hash(&mut executing_fresh_hasher);
-    let executing_fresh_hash = executing_fresh_hasher.finish();
+    let new_fingerprint = configure_fingerprint(
+        &update_result,
+        dependencies,
+        &repo_config.extra_cmake_options,
+        repo_config.conan_toolchain_hash,
+    );
 
     let (cmake_hash_changed, fresh_hash_changed, conan_toolchain_changed) = match last_fingerprint {
         Ok(fingerprint) => (
-            fingerprint.executing_cmake_hash != executing_cmake_hash,
-            fingerprint.executing_fresh_hash != executing_fresh_hash,
+            fingerprint.executing_cmake_hash != new_fingerprint.executing_cmake_hash,
+            fingerprint.executing_fresh_hash != new_fingerprint.executing_fresh_hash,
             fingerprint.conan_toolchain_hash != repo_config.conan_toolchain_hash,
         ),
         Err(_) => (true, true, true),
@@ -492,11 +522,6 @@ fn cmake_configure(
     let need_fresh_configure =
         repo_config.need_cmake_fresh || fresh_hash_changed || conan_toolchain_changed;
     let need_cmake_configure = repo_config.need_cmake || need_fresh_configure || cmake_hash_changed;
-    let new_fingerprint = CMakeConfigureFingerprint {
-        executing_cmake_hash,
-        executing_fresh_hash,
-        conan_toolchain_hash: repo_config.conan_toolchain_hash,
-    };
 
     if need_cmake_configure {
         let mut configure_cmd = std::process::Command::new("cmake");
@@ -555,7 +580,7 @@ fn cmake_configure(
     let project_name = parse_cmake_project_name_from_cache(&cmake_binary_dir)?;
     Ok((
         CMakeConfigureOutput {
-            cmake_pkg_name: project_name,
+            cmake_project_name: project_name,
             install_prefix,
             cmake_binary_dir,
             cmake_generator: update_result.cmake_generator,
@@ -575,14 +600,16 @@ pub struct CMakeConfigureInfo {
     pub cmake_generator_keyword: String,
 }
 
-pub struct CMakeDependencyInfo {
-    pub cmake_pkg_name: String,
-    pub cmake_pkg_config_dir: PathBuf,
+/// A package entry point supplied by a dependency's install tree.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+pub struct CMakePackageConfig {
+    pub name: String,
+    pub directory: PathBuf,
 }
 
 pub struct CMakeConfigureInput {
     pub repo_config: CMakeConfigureInfo,
-    pub dependencies: Vec<CMakeDependencyInfo>,
+    pub dependencies: Vec<CMakePackageConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -595,7 +622,7 @@ pub struct CMakeConfigureFingerprint {
 }
 
 pub struct CMakeConfigureOutput {
-    pub cmake_pkg_name: String,
+    pub cmake_project_name: String,
     pub install_prefix: PathBuf,
     pub cmake_binary_dir: PathBuf,
     pub cmake_generator: String,
@@ -675,6 +702,47 @@ mod tests {
         )
         .unwrap();
         repo_dir
+    }
+
+    #[test]
+    fn exported_packages_drive_preset_bindings_and_fingerprints() {
+        let repo = create_test_preset_repo("build", "install");
+        let package = |name: &str, dir: &str| CMakePackageConfig {
+            name: name.to_owned(),
+            directory: repo.join(dir),
+        };
+        let prepare = |packages: &[CMakePackageConfig]| {
+            prepare_dev_preset(&repo, "Debug", "Visual Studio", None, packages)
+        };
+
+        let initial = [package("Codec", "codec"), package("widgets", "widgets")];
+        let preset = prepare(&initial).unwrap();
+        let original = configure_fingerprint(&preset, &initial, &[], 0);
+        let (_, user_presets) = cmake_presets::parse_cmake_presets(&repo).unwrap();
+        let dev = user_presets.configure_presets.iter()
+            .find(|preset| preset.borrow().name == DEV_PRESET_NAME).unwrap().borrow();
+        let vars = dev.cache_variables.as_ref().unwrap();
+        for package in &initial {
+            let key = format!("{}_DIR", package.name);
+            let directory = convert_to_cmake_path(&package.directory).unwrap();
+            assert_eq!(serde_json::to_value(&vars[&key]).unwrap(), serde_json::json!(directory));
+        }
+
+        let moved = [package("Codec", "other"), package("widgets", "widgets")];
+        let changed = configure_fingerprint(&prepare(&moved).unwrap(), &moved, &[], 0);
+        assert_ne!(original.executing_cmake_hash, changed.executing_cmake_hash);
+        assert_eq!(original.executing_fresh_hash, changed.executing_fresh_hash);
+
+        let renamed = [package("Other", "codec"), package("widgets", "widgets")];
+        let changed = configure_fingerprint(&prepare(&renamed).unwrap(), &renamed, &[], 0);
+        assert_ne!(original.executing_fresh_hash, changed.executing_fresh_hash);
+
+        let duplicate = [package("Codec", "codec"), package("Codec", "codec")];
+        assert!(prepare(&duplicate).is_ok());
+        let conflict = [package("Codec", "codec"), package("Codec", "other")];
+        let error = prepare(&conflict).err().unwrap();
+        assert!(format!("{error:#}").contains("is exported by both"));
+        fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]
