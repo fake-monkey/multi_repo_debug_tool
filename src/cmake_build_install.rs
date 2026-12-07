@@ -240,7 +240,9 @@ fn build_with_auto_fix(
     }
 }
 
-/// Remove stale ignored install artifacts without touching other working-tree files.
+/// 重新安装前，仅清理被 Git 忽略的已安装头文件（扩展名以 h 开头）。
+/// 头文件复制时会保留源文件的修改时间，旧副本可能因此被 CMake 的时间戳检查跳过。
+/// 生成的包配置文件必须保留，避免重建后修改时间变化，触发下游重新配置或编译。
 #[loc_context(format!(
     "Failed to clean Git-ignored files from install directory '{}'",
     install_prefix.display()
@@ -268,16 +270,26 @@ fn clean_ignored_install_files(
         return err_loc!("Cleaning the install directory could remove CMake build files");
     }
 
-    // Git uses slash-separated pathspecs, even on Windows. Literal matching
-    // keeps special characters in directory names from broadening the cleanup.
-    let pathspec = relative
-        .to_str()
-        .ok_or_else(|| anyhow_loc!("Install directory is not a UTF-8 path"))?
-        .replace(std::path::MAIN_SEPARATOR, "/");
+    let mut headers = Vec::new();
+    for entry in WalkDir::new(&install_dir) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let is_header = entry.path().extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.to_ascii_lowercase().starts_with('h'));
+        if is_header {
+            headers.push(entry.path().strip_prefix(&repo_dir)?.to_path_buf());
+        }
+    }
+    if headers.is_empty() {
+        return Ok(());
+    }
+    // Literal pathspecs keep special characters in file names from expanding
+    // the cleanup scope. -X preserves tracked and non-ignored headers.
     let mut command = std::process::Command::new("git");
-    command
-        .args(["--literal-pathspecs", "clean", "-fX", "--", &pathspec])
-        .current_dir(repo_path);
+    command.args(["--literal-pathspecs", "clean", "-fX", "--"])
+        .args(&headers).current_dir(repo_path);
     diag::command_execution::execute_and_print_output_if_debug(&mut command)?;
     Ok(())
 }
@@ -416,7 +428,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_cleanup_only_deletes_ignored_files_inside_the_prefix() {
+    fn install_cleanup_only_deletes_ignored_headers_inside_the_prefix() {
         let repo = std::env::temp_dir().join(format!("repo_debug_clean_{}", uuid::Uuid::new_v4()));
         let prefix = repo.join("out/install");
         let binary = repo.join("build");
@@ -431,25 +443,34 @@ mod tests {
             assert!(output.status.success(), "{:?}", output);
         };
         git(&["init", "--quiet"]);
-        fs::write(repo.join(".gitignore"), "*.stale\n").unwrap();
-        fs::write(prefix.join("tracked.stale"), "").unwrap();
+        fs::write(repo.join(".gitignore"), "*.h\n*.hpp\n*.hxx\n*.cmake\n*.lib\n").unwrap();
+        fs::write(prefix.join("tracked.h"), "").unwrap();
         git(&[
             "update-index",
             "--add",
             "--cacheinfo",
-            "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,out/install/tracked.stale",
+            "100644,e69de29bb2d1d6434b8b29ae775ad8c2e48c5391,out/install/tracked.h",
         ]);
-        fs::write(prefix.join("remove.stale"), "").unwrap();
+        fs::write(prefix.join("remove.h"), "").unwrap();
         fs::write(prefix.join("keep.txt"), "").unwrap();
-        fs::write(repo.join("outside.stale"), "").unwrap();
+        fs::create_dir_all(prefix.join("include/nested")).unwrap();
+        for file in ["include/nested/remove.hpp", "remove.hxx", "CodecConfig.cmake", "codec.lib"] {
+            fs::write(prefix.join(file), "").unwrap();
+        }
+        let config_modified = fs::metadata(prefix.join("CodecConfig.cmake")).unwrap().modified().unwrap();
+        fs::write(repo.join("outside.h"), "").unwrap();
 
         assert!(clean_ignored_install_files(&repo, &repo, &binary).is_err());
         assert!(clean_ignored_install_files(&repo, &prefix, &prefix).is_err());
         clean_ignored_install_files(&repo, &prefix, &binary).unwrap();
-        assert!(!prefix.join("remove.stale").exists());
-        assert!(prefix.join("tracked.stale").exists());
+        assert!(!prefix.join("remove.h").exists());
+        assert!(prefix.join("tracked.h").exists());
         assert!(prefix.join("keep.txt").exists());
-        assert!(repo.join("outside.stale").exists());
+        assert!(!prefix.join("include/nested/remove.hpp").exists());
+        assert!(!prefix.join("remove.hxx").exists());
+        assert!(prefix.join("codec.lib").exists());
+        assert_eq!(fs::metadata(prefix.join("CodecConfig.cmake")).unwrap().modified().unwrap(), config_modified);
+        assert!(repo.join("outside.h").exists());
         fs::remove_dir_all(repo).unwrap();
     }
 
