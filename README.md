@@ -142,19 +142,23 @@ repo_debug -c path\to\multi_repo_debug_param.json
 - `possible_dependencies`: 可能依赖仓库列表
 - `debug_repo_names`: 需要重点调试的仓库标识名列表
 - `config`: 构建类型（`Debug` / `Release` / `RelWithDebInfo` / `MinSizeRel`）
-- `common_conan_options`: 全仓共用 Conan 参数
+- `common_conan_install_options`: 全仓共用 Conan install 参数
+- `common_cmake_configure_options`: 全仓共用 CMake configure 参数
+- `common_cmake_build_options`: 全仓共用 CMake build 参数
 - `compile_commands_config`: `compile_commands.json` 相关配置
 
 ### 4.2 仓库字段（`executable` 与 `possible_dependencies[*]` 共用）
 
 - `url`: 仓库地址（必填）
 - `path`: 相对配置文件目录的本地路径（可选；不存在时会尝试按 `url` clone）
-- `extra_conan_options`: 该仓库额外 Conan 参数
-- `extra_cmake_options`: 该仓库额外 CMake configure 参数
-- `conan_output_folder`: Conan `--output-folder`（默认 `build/conan`）
+- `extra_conan_install_options`: 该仓库额外 Conan 参数
+- `extra_cmake_configure_options`: 该仓库额外 CMake configure 参数
+- `extra_cmake_build_options`: 该仓库额外 CMake build 参数
 - `cmake_generator_keyword`: CMake 生成器的匹配关键字（默认 `"Visual Studio"`）。工具会在仓库的 `CMakeUserPresets.json` / `CMakePresets.json` 中查找 `generator` 字段包含该关键字的预设，并将其作为构建生成器。例如设置 `"Ninja"` 则匹配 `"Ninja"` 或 `"Ninja Multi-Config"` 等预设。
 - `conan_toolchain_managed_by_cmake`: `true` 时不注入 `CMAKE_TOOLCHAIN_FILE`（兼容旧字段名 `use_cmake_conan_files`）
 - `enable`: 是否参与构建分析（默认 `true`）
+
+三组参数分别传给 Conan install、CMake configure 和 CMake build，均为字符串数组，省略时为空。各动作按公共参数、仓库附加参数的顺序逐项传递；重复选项按原生命令规则处理。相对路径以正在执行的仓库目录为基准。CMake install 暂不提供附加参数配置。
 
 ### 4.3 `compile_commands_config`
 
@@ -168,9 +172,9 @@ repo_debug -c path\to\multi_repo_debug_param.json
   "executable": {
     "url": "https://github.com/example/app.git",
     "path": "app",
-    "extra_conan_options": [],
-    "extra_cmake_options": [],
-    "conan_output_folder": "build/conan",
+    "extra_conan_install_options": [],
+    "extra_cmake_configure_options": [],
+    "extra_cmake_build_options": [],
     "conan_toolchain_managed_by_cmake": false,
     "enable": true
   },
@@ -178,16 +182,18 @@ repo_debug -c path\to\multi_repo_debug_param.json
     {
       "url": "https://github.com/example/lib_a.git",
       "path": "lib_a",
-      "extra_conan_options": [],
-      "extra_cmake_options": [],
-      "conan_output_folder": "build/conan",
+      "extra_conan_install_options": [],
+      "extra_cmake_configure_options": [],
+      "extra_cmake_build_options": [],
       "conan_toolchain_managed_by_cmake": false,
       "enable": true
     }
   ],
   "debug_repo_names": ["lib_a"],
   "config": "RelWithDebInfo",
-  "common_conan_options": ["--build=missing"],
+  "common_conan_install_options": ["--build=missing", "--output-folder", "build/conan"],
+  "common_cmake_configure_options": [],
+  "common_cmake_build_options": ["--parallel", "4"],
   "compile_commands_config": {
     "enabled": false,
     "options": []

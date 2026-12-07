@@ -1,6 +1,6 @@
 use super::FileConfig;
 use crate::cmake_build_install::{BuildInstallInput, BuildInstallOutput, BuildInstallTask};
-use crate::cmake_configure::{CMakeConfigureInput, CMakeConfigureOutput, CMakeConfigureTask};
+use crate::cmake_configure::{CMakeConfigureInfo, CMakeConfigureInput, CMakeConfigureOutput, CMakeConfigureTask};
 use crate::compile_commands::{CompileCommandsInput, CompileCommandsTask};
 use crate::conan_executor::{ConanInstallInput, ConanInstallOutput, ConanInstallTask};
 use crate::task::{
@@ -9,7 +9,50 @@ use crate::task::{
 use diag_trace::{anyhow_loc, err_loc};
 use petgraph::visit::Dfs;
 use std::collections::HashSet;
-use std::path::PathBuf;
+
+impl FileConfig {
+    // Task inputs own configuration composition; executors only receive resolved arguments.
+    fn get_cmake_executor_info(&self, name: &str) -> anyhow::Result<CMakeConfigureInfo> {
+        let cache = self.get_interrupt_repo_cache(name)?;
+
+        let repo_dir = &cache.borrow().repo_dir;
+
+        let repo_config = self.get_repo_config(name)?;
+
+        let cache_borrow = cache.borrow();
+        // 如果 Conan 重新安装且 toolchain 内容变化，需要强制 cmake fresh
+        // 这里用「新 hash」对比「上次缓存的 hash」来判断是否变化
+        let need_cmake_fresh = cache_borrow.need_cmake_fresh;
+
+        let conan_toolchain_path = if repo_config.conan_toolchain_managed_by_cmake {
+            None
+        } else {
+            let conan_toolchain_path =
+                cache_borrow.get_abs_path(&cache_borrow.conan_toolchain_path);
+            if conan_toolchain_path.as_os_str().is_empty() {
+                return err_loc!(
+                    "Conan toolchain path is empty while external toolchain injection is enabled"
+                );
+            }
+            Some(conan_toolchain_path)
+        };
+
+        let mut extra_cmake_configure_options = self.common_cmake_configure_options.clone();
+        extra_cmake_configure_options.extend(repo_config.extra_cmake_configure_options.clone());
+
+        Ok(CMakeConfigureInfo {
+            repo_path: repo_dir.clone(),
+            build_config: self.config.clone(),
+            need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
+            need_cmake_fresh,
+            conan_toolchain_path,
+            conan_toolchain_hash: cache_borrow.conan_toolchain_hash,
+            extra_options: extra_cmake_configure_options,
+            cmake_generator_keyword: repo_config.cmake_generator_keyword.clone(),
+        })
+    }
+
+}
 
 impl DataContainerBase for FileConfig {
     fn save(&self) -> anyhow::Result<()> {
@@ -79,15 +122,14 @@ impl IncrementalDataContainer<ConanInstallTask> for FileConfig {
 
         let repo_config = self.get_repo_config(name)?;
 
-        let extra_conan_options = {
-            let mut options = self.common_conan_options.clone();
-            options.extend(repo_config.extra_conan_options.clone());
+        let extra_conan_install_options = {
+            let mut options = self.common_conan_install_options.clone();
+            options.extend(repo_config.extra_conan_install_options.clone());
             options
         };
         Ok(ConanInstallInput {
             repo_dir: repo_dir.clone(),
-            extra_conan_options,
-            conan_output_folder: repo_config.conan_output_folder.clone(),
+            extra_options: extra_conan_install_options,
             need_update: self.need_conan_install_update,
             need_install: self.need_conan_install || self.need_conan_install_update,
         })
@@ -166,7 +208,15 @@ impl DataContainer<BuildInstallTask> for FileConfig {
             need_install: name != self.executable.identification_name, // 可执行程序不安装，只构建
             install_prefix: repo_cache.get_abs_path(&repo_cache.install_prefix),
             cmake_binary_dir: repo_cache.get_abs_path(&repo_cache.cmake_binary_dir),
-            build_parallel: self.cmake_build_parallel.clone(),
+            extra_options: {
+                let mut options = self.common_cmake_build_options.clone();
+                options.extend(
+                    self.get_repo_config(name)?
+                        .extra_cmake_build_options
+                        .clone(),
+                );
+                options
+            },
             cmake_generator: repo_cache.cmake_generator.clone(),
         })
     }
@@ -210,17 +260,25 @@ impl IncrementalDataContainer<CompileCommandsTask> for FileConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmake_build_install::CMakeBuildParallel;
     use crate::config::InterruptRepoCache;
     use crate::repo_config::RepoConfig;
     use std::cell::RefCell;
+    use std::path::PathBuf;
 
     #[test]
-    fn build_install_input_receives_global_build_parallel_config() {
+    fn action_inputs_merge_common_before_repository_options() {
         let mut file_config = FileConfig {
-            cmake_build_parallel: CMakeBuildParallel::Jobs(4),
+            common_cmake_build_options: vec!["--parallel".into(), "4".into()],
+            common_conan_install_options: vec!["--build=missing".into()],
+            common_cmake_configure_options: vec!["-DCOMMON=ON".into()],
             executable: RepoConfig {
                 identification_name: "app".to_string(),
+                extra_cmake_build_options: vec!["--verbose".into()],
+                extra_conan_install_options: vec![
+                    "--output-folder".into(),
+                    "path with spaces".into(),
+                ],
+                extra_cmake_configure_options: vec!["-DLOCAL=ON".into()],
                 ..RepoConfig::empty()
             },
             ..FileConfig::default()
@@ -233,16 +291,33 @@ mod tests {
         file_config
             .interrupt_cache
             .interrupt_repo_cache
-            .insert("pkg".to_string(), RefCell::new(repo_cache));
+            .insert("app".to_string(), RefCell::new(repo_cache));
 
         let input = <FileConfig as DataContainer<BuildInstallTask>>::get_input(
             &file_config,
-            "pkg",
+            "app",
             "build_install",
         )
         .expect("build install input should be created");
 
-        assert_eq!(input.build_parallel, CMakeBuildParallel::Jobs(4));
+        assert_eq!(
+            input.extra_options,
+            ["--parallel", "4", "--verbose"]
+        );
+        let conan = <FileConfig as IncrementalDataContainer<ConanInstallTask>>::get_input(
+            &file_config,
+            "app",
+        )
+        .unwrap();
+        assert_eq!(
+            conan.extra_options,
+            ["--build=missing", "--output-folder", "path with spaces"]
+        );
+        let configure = file_config.get_cmake_executor_info("app").unwrap();
+        assert_eq!(
+            configure.extra_options,
+            ["-DCOMMON=ON", "-DLOCAL=ON"]
+        );
     }
 
     #[test]

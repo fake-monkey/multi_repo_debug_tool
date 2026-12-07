@@ -1,14 +1,13 @@
 mod task_containers;
 
+use crate::HashType;
 use crate::cli::RunArgs;
-use crate::cmake_build_install::CMakeBuildParallel;
-use crate::cmake_configure::{CMakeConfigureInfo, CMakeConfigureOutput, CMakePackageConfig};
+use crate::cmake_configure::{CMakeConfigureOutput, CMakePackageConfig};
 use crate::compile_commands::CompileCommandsConfig;
 use crate::conanfile::{DependencyQueryInput, DependencyTopologicalInfo};
 use crate::repo::{self};
 use crate::repo_config::RepoConfig;
-use crate::HashType;
-use diag_trace::{anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use log::{debug, info, warn};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
@@ -114,11 +113,14 @@ pub struct FileConfig {
     /// CMake配置类型 (Debug/Release/RelWithDebInfo等)
     #[serde(default)]
     pub config: String,
-    #[serde(default)]
-    pub common_conan_options: Vec<String>,
+    #[serde(default, alias = "common_conan_options")]
+    pub common_conan_install_options: Vec<String>,
 
     #[serde(default)]
-    pub cmake_build_parallel: CMakeBuildParallel,
+    pub common_cmake_build_options: Vec<String>,
+
+    #[serde(default)]
+    pub common_cmake_configure_options: Vec<String>,
 
     #[serde(skip)]
     pub need_conan_install: bool,
@@ -308,12 +310,6 @@ impl FileConfig {
             );
         }
 
-        if matches!(self.cmake_build_parallel, CMakeBuildParallel::Jobs(0)) {
-            return err_loc!(
-                "cmake_build_parallel must be a positive integer when set to a number"
-            );
-        }
-
         Ok(())
     }
 
@@ -458,45 +454,6 @@ impl FileConfig {
         }
     }
 
-    pub fn get_cmake_executor_info(&self, name: &str) -> anyhow::Result<CMakeConfigureInfo> {
-        let cache = self.get_interrupt_repo_cache(name)?;
-
-        let repo_dir = &cache.borrow().repo_dir;
-
-        let repo_config = self.get_repo_config(name)?;
-
-        let cache_borrow = cache.borrow();
-        // 如果 Conan 重新安装且 toolchain 内容变化，需要强制 cmake fresh
-        // 这里用「新 hash」对比「上次缓存的 hash」来判断是否变化
-        let need_cmake_fresh = cache_borrow.need_cmake_fresh;
-
-        let conan_toolchain_path = if repo_config.conan_toolchain_managed_by_cmake {
-            None
-        } else {
-            let conan_toolchain_path =
-                cache_borrow.get_abs_path(&cache_borrow.conan_toolchain_path);
-            if conan_toolchain_path.as_os_str().is_empty() {
-                return err_loc!(
-                    "Conan toolchain path is empty while external toolchain injection is enabled"
-                );
-            }
-            Some(conan_toolchain_path)
-        };
-
-        let extra_cmake_options = repo_config.extra_cmake_options.clone();
-
-        Ok(CMakeConfigureInfo {
-            repo_path: repo_dir.clone(),
-            build_config: self.config.clone(),
-            need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
-            need_cmake_fresh,
-            conan_toolchain_path,
-            conan_toolchain_hash: cache_borrow.conan_toolchain_hash,
-            extra_cmake_options,
-            cmake_generator_keyword: repo_config.cmake_generator_keyword.clone(),
-        })
-    }
-
     pub fn get_cmake_packages(&self, name: &str) -> anyhow::Result<Vec<CMakePackageConfig>> {
         let cache = self.get_interrupt_repo_cache(name)?;
         let cache = cache.borrow();
@@ -614,8 +571,6 @@ impl DependencyQueryInput for FileConfig {
 mod tests {
     use super::*;
 
-    const BASE_FILE_CONFIG_JSON_PREFIX: &str = r#"{"executable":{"url":"https://example.com/repo.git","conan_output_folder":"build/conan"},"possible_dependencies":[],"debug_repo_names":[],"config":"Debug","common_conan_options":[],"compile_commands_config":{}"#;
-
     #[test]
     fn missing_or_invalid_interrupt_cache_starts_empty() {
         let path = std::env::temp_dir().join(format!("repo_debug_cache_{}.json", uuid::Uuid::new_v4()));
@@ -639,70 +594,21 @@ mod tests {
     }
 
     #[test]
-    fn file_config_defaults_build_parallel_to_disabled_when_missing() {
+    fn action_options_defaults_aliases_and_removed_fields() {
         let config: FileConfig =
-            serde_json::from_str(&format!("{}}}", BASE_FILE_CONFIG_JSON_PREFIX))
-                .expect("config without cmake_build_parallel should deserialize");
-
-        assert_eq!(config.cmake_build_parallel, CMakeBuildParallel::Disabled);
-    }
-
-    #[test]
-    fn file_config_parses_bool_build_parallel_values() {
-        let config_true: FileConfig = serde_json::from_str(&format!(
-            r#"{}, "cmake_build_parallel":true}}"#,
-            BASE_FILE_CONFIG_JSON_PREFIX
-        ))
-        .expect("true should deserialize");
-        let config_false: FileConfig = serde_json::from_str(&format!(
-            r#"{}, "cmake_build_parallel":false}}"#,
-            BASE_FILE_CONFIG_JSON_PREFIX
-        ))
-        .expect("false should deserialize");
-
-        assert_eq!(config_true.cmake_build_parallel, CMakeBuildParallel::Auto);
-        assert_eq!(
-            config_false.cmake_build_parallel,
-            CMakeBuildParallel::Disabled
-        );
-    }
-
-    #[test]
-    fn file_config_parses_integer_build_parallel_value() {
-        let config: FileConfig = serde_json::from_str(&format!(
-            r#"{}, "cmake_build_parallel":4}}"#,
-            BASE_FILE_CONFIG_JSON_PREFIX
-        ))
-        .expect("positive integer should deserialize");
-
-        assert_eq!(config.cmake_build_parallel, CMakeBuildParallel::Jobs(4));
-    }
-
-    #[test]
-    fn file_config_rejects_invalid_build_parallel_values() {
-        for json in [
-            format!(
-                r#"{}, "cmake_build_parallel":0}}"#,
-                BASE_FILE_CONFIG_JSON_PREFIX
-            ),
-            format!(
-                r#"{}, "cmake_build_parallel":-1}}"#,
-                BASE_FILE_CONFIG_JSON_PREFIX
-            ),
-            format!(
-                r#"{}, "cmake_build_parallel":"true"}}"#,
-                BASE_FILE_CONFIG_JSON_PREFIX
-            ),
-            format!(
-                r#"{}, "cmake_build_parallel":1.5}}"#,
-                BASE_FILE_CONFIG_JSON_PREFIX
-            ),
-        ] {
-            assert!(
-                serde_json::from_str::<FileConfig>(&json).is_err(),
-                "json should be rejected: {}",
-                json
-            );
+            serde_json::from_str(r#"{"executable":{},"cmake_build_parallel":4}"#).unwrap();
+        assert!(config.common_cmake_build_options.is_empty());
+        assert!(config.common_cmake_configure_options.is_empty());
+        assert!(config.common_conan_install_options.is_empty());
+        for (old, new) in [("common_conan_options", "common_conan_install_options")] {
+            let mut value = serde_json::json!({"executable":{}});
+            value[old] = serde_json::json!(["--build=missing"]);
+            let config: FileConfig = serde_json::from_value(value.clone()).unwrap();
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved[new], value[old]);
+            assert!(saved.get(old).is_none());
+            value[new] = serde_json::json!([]);
+            assert!(serde_json::from_value::<FileConfig>(value).is_err());
         }
     }
 }

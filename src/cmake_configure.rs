@@ -1,9 +1,9 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::{
-    task::{IncrementalTask, TaskMeta},
     HashType,
+    task::{IncrementalTask, TaskMeta},
 };
-use diag_trace::{self as diag, err_loc, loc_context, LocContextExt};
+use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
@@ -320,9 +320,7 @@ fn update_dev_preset_from_base(
         .and_then(|variables| variables.get("CMAKE_INSTALL_PREFIX"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| {
-            diag::anyhow_loc!("Base preset CMAKE_INSTALL_PREFIX must be a string")
-        })?;
+        .ok_or_else(|| diag::anyhow_loc!("Base preset CMAKE_INSTALL_PREFIX must be a string"))?;
 
     dev_preset.inherits = Some(vec![base_preset.name.clone()]);
     dev_preset.binary_dir = None;
@@ -459,7 +457,7 @@ fn find_based_preset(
 fn configure_fingerprint(
     update_result: &DevPresetUpdateResult,
     dependencies: &[CMakePackageConfig],
-    extra_cmake_options: &[String],
+    extra_options: &[String],
     conan_toolchain_hash: crate::HashType,
 ) -> CMakeConfigureFingerprint {
     // Package names determine which cached CMake bindings must be cleared.
@@ -470,7 +468,7 @@ fn configure_fingerprint(
         .collect::<BTreeSet<_>>();
 
     let mut executing_cmake_hasher = update_result.new_cmake_user_presets_hasher.clone();
-    extra_cmake_options.hash(&mut executing_cmake_hasher);
+    extra_options.hash(&mut executing_cmake_hasher);
     let executing_cmake_hash = executing_cmake_hasher.finish();
 
     let mut executing_fresh_hasher = DefaultHasher::new();
@@ -507,7 +505,7 @@ fn cmake_configure(
     let new_fingerprint = configure_fingerprint(
         &update_result,
         dependencies,
-        &repo_config.extra_cmake_options,
+        &repo_config.extra_options,
         repo_config.conan_toolchain_hash,
     );
 
@@ -532,7 +530,7 @@ fn cmake_configure(
         if need_fresh_configure {
             configure_cmd.arg("--fresh");
         }
-        let extra_args = &repo_config.extra_cmake_options;
+        let extra_args = &repo_config.extra_options;
         if !extra_args.is_empty() {
             configure_cmd.args(extra_args);
         }
@@ -596,7 +594,7 @@ pub struct CMakeConfigureInfo {
     pub need_cmake_fresh: bool,
     pub conan_toolchain_path: Option<PathBuf>,
     pub conan_toolchain_hash: HashType,
-    pub extra_cmake_options: Vec<String>,
+    pub extra_options: Vec<String>,
     pub cmake_generator_keyword: String,
 }
 
@@ -1040,11 +1038,12 @@ mod tests {
 "#;
         fs::write(&user_presets_path, original_content).unwrap();
 
-        assert!(
-            prepare_dev_preset(&repo_dir, "Debug", "Visual Studio", None, &[]).is_err()
-        );
+        assert!(prepare_dev_preset(&repo_dir, "Debug", "Visual Studio", None, &[]).is_err());
 
-        assert_eq!(fs::read_to_string(&user_presets_path).unwrap(), original_content);
+        assert_eq!(
+            fs::read_to_string(&user_presets_path).unwrap(),
+            original_content
+        );
         fs::remove_dir_all(repo_dir).unwrap();
     }
 

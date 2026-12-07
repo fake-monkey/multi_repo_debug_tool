@@ -1,70 +1,21 @@
-use crate::cmake_configure::CMakePackageConfig;
 use crate::SharedError;
+use crate::cmake_configure::CMakePackageConfig;
 use crate::{
     build_fix::{
-        vcxproj_target_clean_first::VcxprojTargetCleanFirstFixer, CommandErrorFixer,
-        FixActionResult, FixContext,
+        CommandErrorFixer, FixActionResult, FixContext,
+        vcxproj_target_clean_first::VcxprojTargetCleanFirstFixer,
     },
     task::{CoreTask, TaskMeta},
 };
-use diag_trace::{self as diag, anyhow_loc, err_loc, loc_context, LocContextExt};
+use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc, loc_context};
 use log::{debug, info, warn};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use walkdir::WalkDir;
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub enum CMakeBuildParallel {
-    #[default]
-    Disabled,
-    Auto,
-    Jobs(usize),
-}
-
-impl Serialize for CMakeBuildParallel {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self {
-            Self::Disabled => serializer.serialize_bool(false),
-            Self::Auto => serializer.serialize_bool(true),
-            Self::Jobs(jobs) => serializer.serialize_u64(*jobs as u64),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for CMakeBuildParallel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum RawCMakeBuildParallel {
-            Bool(bool),
-            Int(i64),
-        }
-
-        match RawCMakeBuildParallel::deserialize(deserializer)? {
-            RawCMakeBuildParallel::Bool(enabled) => {
-                Ok(if enabled { Self::Auto } else { Self::Disabled })
-            }
-            RawCMakeBuildParallel::Int(jobs) if jobs > 0 => Ok(Self::Jobs(jobs as usize)),
-            RawCMakeBuildParallel::Int(jobs) => Err(serde::de::Error::custom(format!(
-                "cmake build parallel value must be a positive integer, got {}",
-                jobs
-            ))),
-        }
-    }
-}
-
 /// Discover the package entry points exported into this repository's install prefix.
-fn discover_cmake_packages(
-    install_prefix: &Path,
-) -> anyhow::Result<Vec<CMakePackageConfig>> {
+fn discover_cmake_packages(install_prefix: &Path) -> anyhow::Result<Vec<CMakePackageConfig>> {
     if !install_prefix.is_dir() {
         return err_loc!(
             "CMake install directory is unavailable: '{}'",
@@ -111,20 +62,8 @@ pub struct BuildInstallInput {
     pub need_install: bool,
     pub install_prefix: PathBuf,
     pub cmake_binary_dir: PathBuf,
-    pub build_parallel: CMakeBuildParallel,
+    pub extra_options: Vec<String>,
     pub cmake_generator: String,
-}
-
-fn append_parallel_args(cmd: &mut std::process::Command, build_parallel: &CMakeBuildParallel) {
-    match build_parallel {
-        CMakeBuildParallel::Disabled => {}
-        CMakeBuildParallel::Auto => {
-            cmd.arg("--parallel");
-        }
-        CMakeBuildParallel::Jobs(jobs) => {
-            cmd.arg("--parallel").arg(jobs.to_string());
-        }
-    }
 }
 
 pub fn load_install_manifest_txt(binary_path: &Path) -> anyhow::Result<String> {
@@ -204,12 +143,30 @@ pub struct BuildInstallOutput {
     pub cmake_packages: Vec<CMakePackageConfig>,
 }
 
+/// Build options are native arguments; install intentionally uses its own command.
+fn cmake_build_command(
+    repo: &Path,
+    binary: &Path,
+    config: &str,
+    options: &[String],
+) -> std::process::Command {
+    let mut command = std::process::Command::new("cmake");
+    command
+        .arg("--build")
+        .arg(binary)
+        .arg("--config")
+        .arg(config)
+        .args(options)
+        .current_dir(repo);
+    command
+}
+
 fn build_with_auto_fix(
     ms_build_path: &Result<PathBuf, SharedError>,
     rel_binary_prefix: &Path,
     build_config: &str,
     repo_path: &Path,
-    build_parallel: &CMakeBuildParallel,
+    extra_options: &[String],
     cmake_generator: &str,
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
 ) -> anyhow::Result<()> {
@@ -232,14 +189,12 @@ fn build_with_auto_fix(
                 ctx.repo_path.display()
             );
         }
-        let mut build_cmd = std::process::Command::new("cmake");
-        build_cmd
-            .arg("--build")
-            .arg(ctx.rel_binary_prefix)
-            .arg("--config")
-            .arg(ctx.build_config)
-            .current_dir(ctx.repo_path);
-        append_parallel_args(&mut build_cmd, build_parallel);
+        let mut build_cmd = cmake_build_command(
+            ctx.repo_path,
+            ctx.rel_binary_prefix,
+            ctx.build_config,
+            extra_options,
+        );
         vs_dev_env.apply_to_ninja_command(cmake_generator, &mut build_cmd)?;
         let build_result = diag::command_execution::execute_and_print_output_force(&mut build_cmd);
         match build_result {
@@ -340,7 +295,7 @@ fn build_and_install(
         &rel_binary_prefix,
         &repo_config.build_config,
         &repo_path,
-        &repo_config.build_parallel,
+        &repo_config.extra_options,
         &repo_config.cmake_generator,
         vs_dev_env,
     )?;
@@ -460,15 +415,6 @@ impl CoreTask for BuildInstallTask {
 mod tests {
     use super::*;
 
-    fn collect_args(build_parallel: &CMakeBuildParallel) -> Vec<String> {
-        let mut cmd = std::process::Command::new("cmake");
-        cmd.arg("--build").arg("build").arg("--config").arg("Debug");
-        append_parallel_args(&mut cmd, build_parallel);
-        cmd.get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
     #[test]
     fn install_cleanup_only_deletes_ignored_files_inside_the_prefix() {
         let repo = std::env::temp_dir().join(format!("repo_debug_clean_{}", uuid::Uuid::new_v4()));
@@ -532,26 +478,31 @@ mod tests {
     }
 
     #[test]
-    fn build_parallel_disabled_adds_no_parallel_arg() {
+    fn build_command_preserves_native_arguments() {
+        let args = |options: &[String]| {
+            cmake_build_command(Path::new("repo"), Path::new("build"), "Debug", options)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(&[]), ["--build", "build", "--config", "Debug"]);
         assert_eq!(
-            collect_args(&CMakeBuildParallel::Disabled),
-            vec!["--build", "build", "--config", "Debug"]
-        );
-    }
-
-    #[test]
-    fn build_parallel_auto_adds_parallel_without_jobs() {
-        assert_eq!(
-            collect_args(&CMakeBuildParallel::Auto),
-            vec!["--build", "build", "--config", "Debug", "--parallel"]
-        );
-    }
-
-    #[test]
-    fn build_parallel_jobs_adds_parallel_with_jobs() {
-        assert_eq!(
-            collect_args(&CMakeBuildParallel::Jobs(4)),
-            vec!["--build", "build", "--config", "Debug", "--parallel", "4"]
+            args(&[
+                "--parallel".into(),
+                "4".into(),
+                "--target".into(),
+                "target with spaces".into()
+            ]),
+            [
+                "--build",
+                "build",
+                "--config",
+                "Debug",
+                "--parallel",
+                "4",
+                "--target",
+                "target with spaces"
+            ]
         );
     }
 }

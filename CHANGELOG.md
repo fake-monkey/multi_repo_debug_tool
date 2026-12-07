@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0-alpha.1]
+
+### Changed
+
+- 按 Conan install、CMake configure、CMake build 区分公共与仓库附加参数，按顺序透传。旧参数列表名称保留读取别名，保存时使用新名称。
+- **不兼容变更**：删除 `cmake_build_parallel`、`conan_output_folder`，旧值不再生效；请迁移为 build 参数 `--parallel [数量]` 和 Conan install 参数 `--output-folder 路径`。不指定输出目录时使用 Conan 默认行为。
+
+### 配置迁移
+
+旧名称 `common_conan_options`、`extra_conan_options`、`extra_cmake_options` 仍可读取，分别对应 `common_conan_install_options`、`extra_conan_install_options`、`extra_cmake_configure_options`；保存配置只输出新名称。同一字段不能同时填写新旧名称。
+
+`cmake_build_parallel` 和 `conan_output_folder` 已删除，旧值不再生效，需手动迁移：
+
+- 并行构建：在 CMake build 参数中填写 `["--parallel", "4"]`（原 `true` 使用 `["--parallel"]`；原 `false` 不添加参数）。
+- Conan 输出目录：在 Conan install 参数中填写 `["--output-folder", "build/conan"]`；省略时遵循 Conan 原生默认行为。
+
 ## [1.2.1-alpha.1]
 
 ### Added

@@ -26,17 +26,19 @@ pub struct RepoConfig {
     #[serde(skip)]
     pub identification_name: String,
 
-    #[serde(default)]
-    pub extra_conan_options: Vec<String>,
+    #[serde(default, alias = "extra_conan_options")]
+    pub extra_conan_install_options: Vec<String>,
 
-    #[serde(default)]
-    pub extra_cmake_options: Vec<String>,
+    #[serde(default, alias = "extra_cmake_options")]
+    pub extra_cmake_configure_options: Vec<String>,
 
     /// 在 CMake preset 的 generator 字段中查找该关键字。
     #[serde(default = "default_cmake_generator_keyword")]
     pub cmake_generator_keyword: String,
 
-    pub conan_output_folder: PathBuf,
+    /// Raw build arguments, appended after common arguments without interpreting native options.
+    #[serde(default)]
+    pub extra_cmake_build_options: Vec<String>,
 
     /// 为 true 时不在 CMake 预设中注入 `CMAKE_TOOLCHAIN_FILE`，由仓库内 CMake/Conan 流程自行提供 toolchain。
     #[serde(default, alias = "use_cmake_conan_files")]
@@ -57,10 +59,10 @@ impl Default for RepoConfig {
             url: String::new(),
             path: PathBuf::new(),
             identification_name: String::new(),
-            extra_conan_options: Vec::new(),
-            extra_cmake_options: Vec::new(),
+            extra_conan_install_options: Vec::new(),
+            extra_cmake_configure_options: Vec::new(),
             cmake_generator_keyword: default_cmake_generator_keyword(),
-            conan_output_folder: PathBuf::from("."),
+            extra_cmake_build_options: Vec::new(),
             conan_toolchain_managed_by_cmake: true,
             auto_clone: false,
             enable: true,
@@ -82,10 +84,8 @@ mod tests {
 
     #[test]
     fn missing_auto_clone_deserializes_to_enabled() {
-        let config: RepoConfig = serde_json::from_str(
-            r#"{"url":"https://example.com/example/repo.git","conan_output_folder":"build/conan"}"#,
-        )
-        .unwrap();
+        let config: RepoConfig =
+            serde_json::from_str(r#"{"url":"https://example.com/example/repo.git"}"#).unwrap();
 
         assert!(config.auto_clone);
     }
@@ -98,20 +98,43 @@ mod tests {
 
     #[test]
     fn missing_url_deserializes_to_empty_string() {
-        let config: RepoConfig =
-            serde_json::from_str(r#"{"conan_output_folder":"build/conan","auto_clone":false}"#)
-                .unwrap();
+        let config: RepoConfig = serde_json::from_str(r#"{"auto_clone":false}"#).unwrap();
 
         assert!(config.url.is_empty());
     }
 
     #[test]
     fn missing_cmake_generator_keyword_defaults_to_visual_studio() {
-        let config: RepoConfig = serde_json::from_str(
-            r#"{"url":"https://example.com/example/repo.git","conan_output_folder":"build/conan"}"#,
-        )
-        .unwrap();
+        let config: RepoConfig =
+            serde_json::from_str(r#"{"url":"https://example.com/example/repo.git"}"#).unwrap();
 
         assert_eq!(config.cmake_generator_keyword, "Visual Studio");
+    }
+    #[test]
+    fn action_options_aliases_and_defaults() {
+        let config: RepoConfig =
+            serde_json::from_str(r#"{"conan_output_folder":"ignored"}"#).unwrap();
+        assert!(config.extra_conan_install_options.is_empty());
+        assert!(config.extra_cmake_configure_options.is_empty());
+        assert!(config.extra_cmake_build_options.is_empty());
+        assert!(
+            serde_json::to_value(config)
+                .unwrap()
+                .get("conan_output_folder")
+                .is_none()
+        );
+        for (old, new) in [
+            ("extra_conan_options", "extra_conan_install_options"),
+            ("extra_cmake_options", "extra_cmake_configure_options"),
+        ] {
+            let mut value = serde_json::json!({});
+            value[old] = serde_json::json!(["argument with spaces"]);
+            let config: RepoConfig = serde_json::from_value(value.clone()).unwrap();
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved[new], value[old]);
+            assert!(saved.get(old).is_none());
+            value[new] = serde_json::json!([]);
+            assert!(serde_json::from_value::<RepoConfig>(value).is_err());
+        }
     }
 }

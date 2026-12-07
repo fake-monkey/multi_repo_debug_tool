@@ -1,8 +1,8 @@
+use crate::HashType;
 use crate::conanfile;
 use crate::task::{IncrementalTask, TaskMeta};
-use crate::HashType;
 use diag_trace::command_execution::print_command_force;
-use diag_trace::{self as diag, anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc};
 use log::info;
 use serde_json::Value;
 use std::{
@@ -15,8 +15,7 @@ use std::{
 
 pub struct ConanInstallInput {
     pub repo_dir: PathBuf,
-    pub extra_conan_options: Vec<String>,
-    pub conan_output_folder: PathBuf,
+    pub extra_options: Vec<String>,
     pub need_install: bool,
     pub need_update: bool,
 }
@@ -39,18 +38,30 @@ fn extract_generators_folder(stdout: &[u8]) -> Option<PathBuf> {
         .map(|s| PathBuf::from(s))
 }
 
+/// Keep native options opaque; the JSON output remains the source of generated paths.
+fn conan_install_command(input: &ConanInstallInput, update: bool) -> Command {
+    let mut command = Command::new("conan");
+    command
+        .args(["install", ".", "--format=json"])
+        .args(&input.extra_options)
+        .current_dir(&input.repo_dir);
+    if update {
+        command.arg("--update");
+    }
+    command
+}
+
 pub fn conan_install(
     install_input: &ConanInstallInput,
     last_fingerprint: &anyhow::Result<HashType>,
 ) -> anyhow::Result<(ConanInstallOutput, HashType)> {
     let repo_dir = &install_input.repo_dir;
-    let out_dir = &install_input.conan_output_folder;
 
     // 通过 conanfile.get_conanfile_content 获得 conanfile 路径，并计算hash
     let conanfile_content = conanfile::get_conanfile_content(repo_dir)?;
     let mut hasher = DefaultHasher::new();
     conanfile_content.hash(&mut hasher);
-    install_input.extra_conan_options.hash(&mut hasher);
+    install_input.extra_options.hash(&mut hasher);
     let new_conanfile_hash = hasher.finish();
 
     let need_update = match last_fingerprint {
@@ -61,22 +72,7 @@ pub fn conan_install(
     let need_install = install_input.need_install || need_update;
 
     let (new_conan_toolchain_hash, conan_toolchain_path) = if need_install {
-        let mut command = Command::new("conan");
-        command
-            .arg("install")
-            .arg(".")
-            .arg("--output-folder")
-            .arg(out_dir)
-            .arg("--format=json")
-            .current_dir(&repo_dir);
-
-        if install_input.extra_conan_options.len() > 0 {
-            command.args(&install_input.extra_conan_options);
-        }
-
-        if need_update {
-            command.arg("--update");
-        }
+        let mut command = conan_install_command(install_input, need_update);
         print_command_force(&command);
         let cmd_output = diag::command_execution::execute_and_print_output_force(&mut command)
             .with_loc_context(|| "conan install 命令执行失败")?;
@@ -132,5 +128,45 @@ impl IncrementalTask for ConanInstallTask {
         last_fingerprint: &anyhow::Result<Self::Fingerprint>,
     ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
         conan_install(&input, last_fingerprint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_command_uses_native_output_defaults_and_preserves_arguments() {
+        let mut input = ConanInstallInput {
+            repo_dir: PathBuf::from("repo"),
+            extra_options: vec![],
+            need_install: true,
+            need_update: false,
+        };
+        let args = |input: &ConanInstallInput| {
+            conan_install_command(input, false)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(&input), ["install", ".", "--format=json"]);
+        input.extra_options =
+            vec!["--output-folder".into(), "path with spaces".into()];
+        assert_eq!(
+            args(&input),
+            [
+                "install",
+                ".",
+                "--format=json",
+                "--output-folder",
+                "path with spaces"
+            ]
+        );
+        assert_eq!(
+            extract_generators_folder(
+                br#"{"graph":{"nodes":{"0":{"generators_folder":"actual/generators"}}}}"#
+            ),
+            Some(PathBuf::from("actual/generators"))
+        );
     }
 }
