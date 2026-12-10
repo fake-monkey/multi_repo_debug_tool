@@ -71,22 +71,19 @@ fn convert_to_cmake_path(path: &Path) -> anyhow::Result<String> {
 fn resolve_repo_relative_preset_path(
     source_dir: &Path,
     preset_path: &str,
-    field_name: &str,
 ) -> anyhow::Result<PathBuf> {
     let source_dir = source_dir
         .absolutize()
         .map(|path| path.to_path_buf())
         .with_loc_context(|| {
             format!(
-                "Failed to absolutize source directory '{}' while resolving preset field '{}'",
-                source_dir.display(),
-                field_name
+                "Failed to absolutize source directory '{}'",
+                source_dir.display()
             )
         })?;
     if preset_path.contains("$env{") || preset_path.contains("$penv{") {
         return err_loc!(
-            "Environment variable macros are not supported in preset field '{}': '{}'",
-            field_name,
+            "Environment variable macros are not supported in preset path '{}'",
             preset_path
         );
     }
@@ -94,8 +91,7 @@ fn resolve_repo_relative_preset_path(
     let expanded_path = preset_path.replace("${sourceDir}", &source_dir.to_string_lossy());
     if contains_preset_macro(&expanded_path) {
         return err_loc!(
-            "Unsupported unresolved macro in preset field '{}': '{}'",
-            field_name,
+            "Unsupported unresolved macro in preset path '{}'",
             preset_path
         );
     }
@@ -111,8 +107,7 @@ fn resolve_repo_relative_preset_path(
         .map(|path| path.to_path_buf())
         .with_loc_context(|| {
             format!(
-                "Failed to absolutize resolved preset field '{}': original='{}', resolved='{}'",
-                field_name,
+                "Failed to absolutize preset path: original='{}', resolved='{}'",
                 preset_path,
                 absolute_path.display()
             )
@@ -121,8 +116,7 @@ fn resolve_repo_relative_preset_path(
     let relative_path = pathdiff::diff_paths(&absolute_path, &source_dir);
     let Some(relative_path) = relative_path.filter(|path| !path.is_absolute()) else {
         return err_loc!(
-            "Failed to make preset field '{}' relative to repo root: original='{}', resolved='{}', repo='{}'",
-            field_name,
+            "Failed to make preset path relative to repo root: original='{}', resolved='{}', repo='{}'",
             preset_path,
             absolute_path.display(),
             source_dir.display()
@@ -201,9 +195,10 @@ fn prepare_dev_preset(
         dependencies,
     )?;
 
-    let binary_dir = resolve_repo_relative_preset_path(repo_path, &raw_binary_dir, "binaryDir")?;
-    let install_dir =
-        resolve_repo_relative_preset_path(repo_path, &raw_install_dir, "CMAKE_INSTALL_PREFIX")?;
+    let binary_dir = resolve_repo_relative_preset_path(repo_path, &raw_binary_dir)
+        .with_loc_context(|| "Failed to resolve preset field 'binaryDir'")?;
+    let install_dir = resolve_repo_relative_preset_path(repo_path, &raw_install_dir)
+        .with_loc_context(|| "Failed to resolve preset field 'CMAKE_INSTALL_PREFIX'")?;
 
     let changed = {
         let updated_preset = user_presets.configure_presets[dev_idx]
@@ -964,9 +959,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
 
-        let resolved =
-            resolve_repo_relative_preset_path(&repo_dir, "out/../build/debug", "binaryDir")
-                .unwrap();
+        let resolved = resolve_repo_relative_preset_path(&repo_dir, "out/../build/debug").unwrap();
 
         assert_eq!(resolved, PathBuf::from("build/debug"));
     }
@@ -978,12 +971,8 @@ mod tests {
         let repo_dir = parent_dir.join("repo");
         let external_dir = parent_dir.join("external");
 
-        let resolved = resolve_repo_relative_preset_path(
-            &repo_dir,
-            external_dir.to_str().unwrap(),
-            "binaryDir",
-        )
-        .unwrap();
+        let resolved =
+            resolve_repo_relative_preset_path(&repo_dir, external_dir.to_str().unwrap()).unwrap();
 
         assert_eq!(resolved, PathBuf::from("..").join("external"));
     }
@@ -991,16 +980,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn rejects_cross_volume_absolute_preset_path() {
-        let error = resolve_repo_relative_preset_path(
-            Path::new(r"C:\repo"),
-            r"D:\external\build",
-            "binaryDir",
-        )
-        .err()
-        .expect("cross-volume path should fail");
+        let error = resolve_repo_relative_preset_path(Path::new(r"C:\repo"), r"D:\external\build")
+            .err()
+            .expect("cross-volume path should fail");
 
         let message = format!("{error:?}");
-        assert!(message.contains("Failed to make preset field 'binaryDir' relative to repo root"));
+        assert!(message.contains("Failed to make preset path relative to repo root"));
         assert!(message.contains(r"D:\external\build"));
         assert!(message.contains(r"C:\repo"));
     }
@@ -1075,12 +1060,8 @@ mod tests {
         )
         .unwrap();
 
-        let relative = resolve_repo_relative_preset_path(
-            &repo_dir,
-            "${sourceDir}/out/build/debug",
-            "binaryDir",
-        )
-        .unwrap();
+        let relative =
+            resolve_repo_relative_preset_path(&repo_dir, "${sourceDir}/out/build/debug").unwrap();
         let resolved = repo_dir.join(relative);
 
         assert_eq!(resolved, binary_dir);
