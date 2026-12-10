@@ -212,7 +212,7 @@ repo_debug [OPTIONS]
 常用参数：
 - `-c, --config-file <PATH>`: 指定配置文件
 - `--check`: 只打印参与仓库分支信息后退出
-- `--conan`: 执行 Conan install（按需增量）
+- `--conan`: 强制执行 Conan install
 - `--conan-update`: Conan install 且强制带 `--update`
 - `--cmake [PATH ...]`: 对全部或指定仓库执行 CMake configure
 - `--cmake-fresh [PATH ...]`: 对全部或指定仓库执行 CMake configure --fresh

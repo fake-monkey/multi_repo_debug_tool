@@ -39,13 +39,13 @@ fn extract_generators_folder(stdout: &[u8]) -> Option<PathBuf> {
 }
 
 /// Keep native options opaque; the JSON output remains the source of generated paths.
-fn conan_install_command(input: &ConanInstallInput, update: bool) -> Command {
+fn conan_install_command(input: &ConanInstallInput) -> Command {
     let mut command = Command::new("conan");
     command
         .args(["install", ".", "--format=json"])
         .args(&input.extra_options)
         .current_dir(&input.repo_dir);
-    if update {
+    if input.need_update {
         command.arg("--update");
     }
     command
@@ -64,15 +64,16 @@ pub fn conan_install(
     install_input.extra_options.hash(&mut hasher);
     let new_conanfile_hash = hasher.finish();
 
-    let need_update = match last_fingerprint {
+    // Local input changes require another install. Checking for remote updates is opt-in.
+    let fingerprint_changed = match last_fingerprint {
         Ok(fingerprint) => new_conanfile_hash != *fingerprint,
         Err(_) => true,
-    } || install_input.need_update;
+    };
 
-    let need_install = install_input.need_install || need_update;
+    let need_install = install_input.need_install || install_input.need_update || fingerprint_changed;
 
     let (new_conan_toolchain_hash, conan_toolchain_path) = if need_install {
-        let mut command = conan_install_command(install_input, need_update);
+        let mut command = conan_install_command(install_input);
         print_command_force(&command);
         let cmd_output = diag::command_execution::execute_and_print_output_force(&mut command)
             .with_loc_context(|| "conan install 命令执行失败")?;
@@ -144,12 +145,15 @@ mod tests {
             need_update: false,
         };
         let args = |input: &ConanInstallInput| {
-            conan_install_command(input, false)
+            conan_install_command(input)
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(args(&input), ["install", ".", "--format=json"]);
+        input.need_update = true;
+        assert_eq!(args(&input), ["install", ".", "--format=json", "--update"]);
+        input.need_update = false;
         input.extra_options =
             vec!["--output-folder".into(), "path with spaces".into()];
         assert_eq!(
