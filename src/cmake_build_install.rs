@@ -8,7 +8,7 @@ use crate::{
     task::{CoreTask, TaskMeta},
 };
 use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc, loc_context};
-use log::{debug, info, warn};
+use log::{debug, info};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -243,6 +243,9 @@ fn build_with_auto_fix(
 /// 重新安装前，仅清理被 Git 忽略的已安装头文件（扩展名以 h 开头）。
 /// 头文件复制时会保留源文件的修改时间，旧副本可能因此被 CMake 的时间戳检查跳过。
 /// 生成的包配置文件必须保留，避免重建后修改时间变化，触发下游重新配置或编译。
+///
+/// 已弃用：测试发现安装前的清理流程存在问题，暂时停用并保留实现。
+#[allow(dead_code)]
 #[loc_context(format!(
     "Failed to clean Git-ignored files from install directory '{}'",
     install_prefix.display()
@@ -332,13 +335,14 @@ fn build_and_install(
                 })?;
             Ok(())
         }
-        if let Err(error) = clean_ignored_install_files(
-            repo_path,
-            &repo_config.install_prefix,
-            &repo_config.cmake_binary_dir,
-        ) {
-            warn!("Continuing installation: {error:#}");
-        }
+        // 已弃用：测试发现清理流程存在问题，安装时跳过此步骤。
+        // if let Err(error) = clean_ignored_install_files(
+        //     repo_path,
+        //     &repo_config.install_prefix,
+        //     &repo_config.cmake_binary_dir,
+        // ) {
+        //     log::warn!("Continuing installation: {error:#}");
+        // }
         cmake_install(&cpp_build_config, &repo_path, &rel_binary_prefix)?;
         supplement_other_cmake_config(&repo_config.cmake_binary_dir, &repo_config.build_config)?;
         discover_cmake_packages(&repo_config.install_prefix)?
