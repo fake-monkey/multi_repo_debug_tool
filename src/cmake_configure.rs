@@ -1,7 +1,7 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::stable_packages::{self, PackageBinding};
 use crate::task::{CoreTask, TaskMeta};
-use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
+use diag_trace::{self as diag, err_loc, loc_context, LocContextExt};
 use log::{debug, info};
 use path_absolutize::Absolutize;
 use serde_json::Value;
@@ -341,6 +341,10 @@ fn update_dev_preset_from_base(
         cache_var.remove(&key);
     }
 
+    // 已知限制：`find_package(Foo)` 只读取精确的 `Foo_DIR`，而这里的名字取自
+    // `<name>Config.cmake` 的文件名。消费方写法与文件名大小写不一致时注入不生效：
+    // Windows 下可能悄悄回落到 toolchain 中的 Conan 缓存包（来源错误却不报错），
+    // Linux 的文件系统大小写敏感，则直接找不到包。
     let mut package_dirs = std::collections::BTreeMap::new();
     for package in dependencies {
         let directory = convert_to_cmake_path(&package.directory)?;
@@ -348,7 +352,9 @@ fn update_dev_preset_from_base(
             if previous != directory {
                 return err_loc!(
                     "CMake package '{}' is exported by both '{}' and '{}'",
-                    package.name, previous, directory
+                    package.name,
+                    previous,
+                    directory
                 );
             }
         }
@@ -440,8 +446,11 @@ fn cmake_configure(
     let cpp_build_config = repo_config.build_config.as_str();
     let deployment_started = std::time::Instant::now();
     let dependencies = stable_packages::deploy(repo_path, cpp_build_config, packages)?;
-    debug!("Stable dependency deployment for '{}' took {:?}",
-        repo_path.display(), deployment_started.elapsed());
+    debug!(
+        "Stable dependency deployment for '{}' took {:?}",
+        repo_path.display(),
+        deployment_started.elapsed()
+    );
     let update_result = prepare_dev_preset(
         &repo_path,
         &cpp_build_config,
@@ -506,8 +515,10 @@ fn cmake_configure(
             )
         })?;
     if !cmake_binary_dir.join("CMakeCache.txt").is_file() {
-        return err_loc!("No CMake cache in '{}'. Run repo_debug with --cmake to configure it.",
-            cmake_binary_dir.display());
+        return err_loc!(
+            "No CMake cache in '{}'. Run repo_debug with --cmake to configure it.",
+            cmake_binary_dir.display()
+        );
     }
     let project_name = parse_cmake_project_name_from_cache(&cmake_binary_dir)?;
     Ok(CMakeConfigureOutput {
@@ -626,13 +637,20 @@ mod tests {
         let initial = [package("Codec", "codec"), package("widgets", "widgets")];
         prepare(&initial).unwrap();
         let (_, user_presets) = cmake_presets::parse_cmake_presets(&repo).unwrap();
-        let dev = user_presets.configure_presets.iter()
-            .find(|preset| preset.borrow().name == DEV_PRESET_NAME).unwrap().borrow();
+        let dev = user_presets
+            .configure_presets
+            .iter()
+            .find(|preset| preset.borrow().name == DEV_PRESET_NAME)
+            .unwrap()
+            .borrow();
         let vars = dev.cache_variables.as_ref().unwrap();
         for package in &initial {
             let key = format!("{}_DIR", package.name);
             let directory = convert_to_cmake_path(&package.directory).unwrap();
-            assert_eq!(serde_json::to_value(&vars[&key]).unwrap(), serde_json::json!(directory));
+            assert_eq!(
+                serde_json::to_value(&vars[&key]).unwrap(),
+                serde_json::json!(directory)
+            );
         }
 
         let duplicate = [package("Codec", "codec"), package("Codec", "codec")];
@@ -746,8 +764,9 @@ mod tests {
             .iter()
             .position(|preset| preset.borrow().name == DEV_PRESET_NAME)
             .unwrap();
-        user_presets.configure_presets[dev_idx].borrow_mut().inherits =
-            Some(vec!["user-candidate".to_string()]);
+        user_presets.configure_presets[dev_idx]
+            .borrow_mut()
+            .inherits = Some(vec!["user-candidate".to_string()]);
         prepare_base_preset_candidates(&mut presets, &user_presets).unwrap();
 
         let result = update_dev_preset_from_base(
@@ -923,8 +942,7 @@ mod tests {
 
     #[test]
     fn path_resolution_failure_does_not_modify_existing_user_presets() {
-        let repo_dir =
-            create_test_preset_repo("$env{BUILD_ROOT}/build", "${sourceDir}/install");
+        let repo_dir = create_test_preset_repo("$env{BUILD_ROOT}/build", "${sourceDir}/install");
         let user_presets_path = repo_dir.join("CMakeUserPresets.json");
         let original_content = r#"{
   "version": 7,
