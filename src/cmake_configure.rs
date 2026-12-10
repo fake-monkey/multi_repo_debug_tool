@@ -446,7 +446,7 @@ fn cmake_configure(
     let repo_path = &repo_config.repo_path;
     let cpp_build_config = repo_config.build_config.as_str();
     let deployment_started = std::time::Instant::now();
-    let dependencies = stable_packages::deploy(repo_path, cpp_build_config, packages)?;
+    let dependencies = stable_packages::deploy(repo_path, packages)?;
     debug!(
         "Stable dependency deployment for '{}' took {:?}",
         repo_path.display(),

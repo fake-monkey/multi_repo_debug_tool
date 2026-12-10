@@ -23,7 +23,8 @@ pub struct InterruptRepoCache {
     pub repo_dir: PathBuf,
 
     pub conan_toolchain_path: PathBuf,
-    pub conan_packages: HashMap<String, Vec<PackageRoot>>,
+    /// `None` 表示从未安装过；`Some(空列表)` 表示安装成功但没有导出 CMake 包。
+    pub conan_packages: Option<Vec<PackageRoot>>,
 
     /// 是否执行 cmake，其实不是中断数据，而是 cli 参数解析结果
     #[serde(skip)]
@@ -44,7 +45,7 @@ pub struct InterruptRepoCache {
     /// 可直接访问的cmake install目录
     pub install_prefix: PathBuf,
 
-    pub cmake_packages: HashMap<String, Vec<PackageRoot>>,
+    pub cmake_packages: Vec<PackageRoot>,
 
     pub task_fingerprints: HashMap<String, serde_json::Value>,
 }

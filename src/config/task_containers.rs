@@ -116,17 +116,14 @@ impl DataContainer<ConanInstallTask> for FileConfig {
         let repo_config = self.get_repo_config(name)?;
         let mut extra_options = self.common_conan_install_options.clone();
         extra_options.extend(repo_config.extra_conan_install_options.clone());
-        let cached = cache
-            .conan_packages
-            .get(&self.config)
-            .is_some_and(|packages| {
-                packages.iter().all(|package| {
-                    package
-                        .exports
-                        .iter()
-                        .all(|export| package.root.join(&export.config).is_file())
-                })
-            });
+        let cached = cache.conan_packages.as_ref().is_some_and(|packages| {
+            packages.iter().all(|package| {
+                package
+                    .exports
+                    .iter()
+                    .all(|export| package.root.join(&export.config).is_file())
+            })
+        });
         // 只在本工具负责注入 toolchain 时，才需要保证上次记录的文件仍然存在；
         // 托管给项目时该文件不由本工具维护，无从校验，也就不作为重装依据。
         let toolchain_missing = !repo_config.conan_toolchain_managed_by_cmake
@@ -150,9 +147,7 @@ impl DataContainer<ConanInstallTask> for FileConfig {
             if let Some(path) = install.toolchain_path {
                 cache.conan_toolchain_path = cache.get_rel_path(&path)?;
             }
-            cache
-                .conan_packages
-                .insert(self.config.clone(), install.packages);
+            cache.conan_packages = Some(install.packages);
         }
         Ok(())
     }
@@ -248,15 +243,14 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
                 continue;
             }
             let cache = self.get_interrupt_repo_cache(dep_name)?.borrow();
-            if let Some(packages) = cache.cmake_packages.get(&self.config) {
-                all_dep_info.extend(packages.iter().cloned());
-            }
+            all_dep_info.extend(cache.cmake_packages.iter().cloned());
         }
 
         let cache = self.get_interrupt_repo_cache(name)?.borrow();
-        let packages = cache.conan_packages.get(&self.config).ok_or_else(|| {
-            anyhow_loc!("No Conan install result for '{}' ({})", name, self.config)
-        })?;
+        let packages = cache
+            .conan_packages
+            .as_deref()
+            .ok_or_else(|| anyhow_loc!("No Conan install result for '{}'", name))?;
         let dependencies = select_package_bindings(all_dep_info, packages)?;
         let cmake_executor_info = self.get_cmake_executor_info(name)?;
         Ok(CMakeConfigureInput {
@@ -309,10 +303,7 @@ impl DataContainer<BuildInstallTask> for FileConfig {
                 exports: install.exports,
             })
             .collect();
-        cache
-            .borrow_mut()
-            .cmake_packages
-            .insert(self.config.clone(), packages);
+        cache.borrow_mut().cmake_packages = packages;
         Ok(())
     }
 }

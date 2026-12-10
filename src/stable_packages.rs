@@ -196,9 +196,11 @@ fn update_changed_files(
 }
 
 /// Deploy the selected exports and return the directories to inject into the CMake preset.
+///
+/// 目录不按构建配置分层：多配置包的一个产物根同时服务所有配置，切配置时路径保持不变，
+/// 这样 `<pkg>_DIR` 无需重写。单配置依赖需要重新解析时由用户显式触发。
 pub fn deploy(
     repo: &Path,
-    build_config: &str,
     packages: &[PackageBinding],
 ) -> anyhow::Result<Vec<crate::cmake_configure::CMakePackageConfig>> {
     #[cfg(windows)]
@@ -206,11 +208,7 @@ pub fn deploy(
         if packages.is_empty() {
             return Ok(Vec::new());
         }
-        // 目录名长度会叠加到下游命令上，取 MD5 前 6 位即可区分：构建配置名只有四个固定取值。
-        let configuration_id = format!("{:x}", md5::compute(build_config.as_bytes()));
-        let directory = repo
-            .join("build/conan_installed")
-            .join(&configuration_id[..6]);
+        let directory = repo.join("build/conan_installed");
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -259,7 +257,7 @@ pub fn deploy(
     }
     #[cfg(not(windows))]
     {
-        let _ = (repo, build_config);
+        let _ = repo;
         if !packages.is_empty() {
             return err_loc!("Stable CMake package deployment requires Windows junctions");
         }
@@ -384,8 +382,8 @@ mod tests {
             fs::write(file, "")?;
         }
         write_manifest(&root)?;
-        let bindings = deploy(&repo, "Debug", &packages)?;
-        let link = repo.join("build/conan_installed/a60390/example");
+        let bindings = deploy(&repo, &packages)?;
+        let link = repo.join("build/conan_installed/example");
         assert_eq!(bindings[0].directory, link.join("cmake"));
         assert_eq!(bindings[1].directory, link.join("lib/cmake"));
         assert_eq!(fs::canonicalize(&link)?, fs::canonicalize(&root)?);
