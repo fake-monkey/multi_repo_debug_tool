@@ -206,8 +206,11 @@ pub fn deploy(
         if packages.is_empty() {
             return Ok(Vec::new());
         }
+        // 目录名长度会叠加到下游命令上，取 MD5 前 6 位即可区分：构建配置名只有四个固定取值。
         let configuration_id = format!("{:x}", md5::compute(build_config.as_bytes()));
-        let directory = repo.join("build/conan_installed").join(configuration_id);
+        let directory = repo
+            .join("build/conan_installed")
+            .join(&configuration_id[..6]);
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -382,7 +385,7 @@ mod tests {
         }
         write_manifest(&root)?;
         let bindings = deploy(&repo, "Debug", &packages)?;
-        let link = repo.join("build/conan_installed/a603905470e2a5b8c13e96b579ef0dba/example");
+        let link = repo.join("build/conan_installed/a60390/example");
         assert_eq!(bindings[0].directory, link.join("cmake"));
         assert_eq!(bindings[1].directory, link.join("lib/cmake"));
         assert_eq!(fs::canonicalize(&link)?, fs::canonicalize(&root)?);
