@@ -1,14 +1,18 @@
-use diag_trace::{LocContextExt, err_loc};
+use diag_trace::{err_loc, LocContextExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 const MANIFEST: &str = "conanmanifest.txt";
+
+/// 本地安装包清单的首行。Conan 用 `time.time()` 写入构建时刻，这里用纪元零点作为
+/// 哨兵值：真实包不会等于它，所以人工扫描清单即可分辨来源。该差异仅供识别，
+/// 代码不得据此分支；变更判断只依赖条目中的 MD5。
+const LOCAL_MANIFEST_TIMESTAMP: &str = "0000000000";
 
 /// A producer's install root and its CMake entry points, independent of consumer junctions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,7 +60,10 @@ pub fn discover_exports(root: &Path) -> anyhow::Result<Vec<PackageExport>> {
     Ok(exports)
 }
 
-/// Write Conan-compatible content digests at the producer, where the install tree is complete.
+/// Write the content digests of an install tree in Conan's `path: md5` entry format.
+///
+/// 首行保留 Conan 的数字时间戳形态，让清单在结构上仍是可解析的；但取值固定为纪元
+/// 零点，真实包不可能出现该时间戳，因此打开清单即可分辨本地构建注入与远端缓存包。
 pub fn write_manifest(root: &Path) -> anyhow::Result<()> {
     let path = root.join(MANIFEST);
     let mut files = BTreeMap::new();
@@ -83,9 +90,8 @@ pub fn write_manifest(root: &Path) -> anyhow::Result<()> {
         }
         files.insert(relative, digest.finalize());
     }
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut manifest = format!("{timestamp}\n");
-    for (relative, digest) in files {
+    let mut manifest = format!("{LOCAL_MANIFEST_TIMESTAMP}\n");
+    for (relative, digest) in &files {
         use std::fmt::Write;
         writeln!(manifest, "{relative}: {digest:x}")?;
     }
@@ -109,16 +115,20 @@ fn validate_relative(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 校验并解析清单。首行兼容两种来源：Conan 写入的浮点秒，以及本工具写入的 `LOCAL_MANIFEST_TIMESTAMP`。
+///
+/// 首行只用于确认文件仍是清单格式，解析结果直接丢弃：时间戳属于 Conan 的格式约定，
+/// 本工具永远不管它的值。判断产物是否变化只看每个文件的 MD5——时间戳记录的是包生成
+/// 时刻，内容更新时未必跟着变，用它判断变更既不准确也不可靠。
 fn read_manifest(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, String>> {
     let path = root.join(MANIFEST);
     let contents = fs::read_to_string(&path)
         .with_loc_context(|| format!("Failed to read '{}'", path.display()))?;
     let mut lines = contents.lines();
-    lines
-        .next()
-        .unwrap_or_default()
-        .parse::<u64>()
-        .with_loc_context(|| format!("Invalid timestamp in '{}'", path.display()))?;
+    let header = lines.next().unwrap_or_default();
+    if header.parse::<f64>().is_err() {
+        return err_loc!("Invalid timestamp in '{}'", path.display());
+    }
     let mut files = BTreeMap::new();
     for line in lines {
         let Some((relative, digest)) = line.rsplit_once(": ") else {
@@ -149,6 +159,7 @@ fn update_changed_files(
     new: &BTreeMap<PathBuf, String>,
 ) -> anyhow::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
+    use std::time::SystemTime;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     let now = SystemTime::now();
     let physical_target = fs::canonicalize(target)?;
@@ -196,9 +207,7 @@ pub fn deploy(
             return Ok(Vec::new());
         }
         let configuration_id = format!("{:x}", md5::compute(build_config.as_bytes()));
-        let directory = repo
-            .join("build/conan_installed")
-            .join(configuration_id);
+        let directory = repo.join("build/conan_installed").join(configuration_id);
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -397,7 +406,7 @@ mod tests {
         fs::write(new.join("added.h"), "new")?;
         fs::write(old.join("same.h"), "same")?;
         fs::write(new.join("same.h"), "same")?;
-        let older = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let older = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         for name in ["changed.h", "added.h", "same.h"] {
             File::options()
                 .write(true)
@@ -428,6 +437,60 @@ mod tests {
         assert_eq!(fs::read_to_string(link.join("changed.h"))?, "old");
         fs::remove_dir(&link)?;
         fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    fn create_install_tree(files: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
+        let root = std::env::temp_dir().join(format!("repo-debug-manifest-{}", Uuid::new_v4()));
+        for (relative, contents) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().expect("test file has a parent"))?;
+            fs::write(&path, contents)?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn written_manifest_marks_local_origin() -> anyhow::Result<()> {
+        let root = create_install_tree(&[("cmake/WidgetConfig.cmake", "config")])?;
+        write_manifest(&root)?;
+        let contents = fs::read_to_string(root.join(MANIFEST))?;
+        assert_eq!(
+            contents,
+            format!(
+                "{LOCAL_MANIFEST_TIMESTAMP}\ncmake/WidgetConfig.cmake: {:x}\n",
+                md5::compute("config")
+            )
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reads_conan_and_local_manifests_alike() -> anyhow::Result<()> {
+        let root = create_install_tree(&[("cmake/WidgetConfig.cmake", "config")])?;
+        write_manifest(&root)?;
+        let local = read_manifest(&root)?;
+        assert_eq!(local.len(), 1);
+        assert!(local.contains_key(Path::new("cmake/WidgetConfig.cmake")));
+
+        // Conan 以 time.time() 写入首行，可能是浮点秒。
+        let digest = local.values().next().expect("one entry").to_owned();
+        fs::write(
+            root.join(MANIFEST),
+            format!("1665331843.337412\ncmake/WidgetConfig.cmake: {digest}\n"),
+        )?;
+        assert_eq!(read_manifest(&root)?, local);
+
+        // 除时间戳外，首行必须是一条合法条目。
+        fs::write(root.join(MANIFEST), "local-install\n")?;
+        assert!(read_manifest(&root).is_err());
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 }
