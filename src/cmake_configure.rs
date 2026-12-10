@@ -48,7 +48,11 @@ struct DevPresetUpdateResult {
 }
 
 struct DevPresetBaseUpdateResult {
+    /// 匹配的 CMake preset 中的 `binaryDir` 原始字符串，缺省时取默认值。
+    /// 由 `prepare_dev_preset` 展开宏并转换为相对仓库根目录的路径。
     binary_dir: String,
+    /// 匹配的 CMake preset 中的 `CMAKE_INSTALL_PREFIX` 原始字符串，缺省时取默认值。
+    /// 由 `prepare_dev_preset` 展开宏并转换为相对仓库根目录的路径。
     install_dir: String,
     cmake_generator: String,
 }
@@ -232,6 +236,8 @@ fn prepare_dev_preset(
 }
 
 const DEV_PRESET_NAME: &str = "multi_repo_dev_config";
+const DEFAULT_BINARY_DIR: &str = "${sourceDir}/build";
+const DEFAULT_INSTALL_DIR: &str = "${sourceDir}/install";
 
 fn prepare_base_preset_candidates(
     presets: &mut CMakePresets,
@@ -289,23 +295,35 @@ fn update_dev_preset_from_base(
         .generator
         .clone()
         .ok_or_else(|| diag::anyhow_loc!("Base preset generator is missing"))?;
-    let binary_dir = base_preset
-        .binary_dir
-        .clone()
-        .ok_or_else(|| diag::anyhow_loc!("Base preset binaryDir is missing"))?;
-    let install_dir = base_preset
+    let base_install_prefix = base_preset
         .cache_variables
         .as_ref()
-        .and_then(|variables| variables.get("CMAKE_INSTALL_PREFIX"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| diag::anyhow_loc!("Base preset CMAKE_INSTALL_PREFIX must be a string"))?;
+        .and_then(|variables| variables.get("CMAKE_INSTALL_PREFIX"));
+    let inherited_install_dir = match base_install_prefix {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => Some(path.as_str()),
+        Some(_) => return err_loc!("Base preset CMAKE_INSTALL_PREFIX must be a string"),
+    };
+    let binary_dir = base_preset
+        .binary_dir
+        .as_deref()
+        .unwrap_or(DEFAULT_BINARY_DIR);
+    let install_dir = inherited_install_dir.unwrap_or(DEFAULT_INSTALL_DIR);
 
     dev_preset.inherits = Some(vec![base_preset.name.clone()]);
-    dev_preset.binary_dir = None;
+    // Write missing paths into the generated preset so CMake and downstream tasks agree.
+    dev_preset.binary_dir = if base_preset.binary_dir.is_none() {
+        Some(binary_dir.to_string())
+    } else {
+        None
+    };
 
     let cache_var = dev_preset.cache_variables.get_or_insert_with(BTreeMap::new);
-    cache_var.remove("CMAKE_INSTALL_PREFIX");
+    if inherited_install_dir.is_none() {
+        cache_var.insert("CMAKE_INSTALL_PREFIX".to_string(), install_dir.into());
+    } else {
+        cache_var.remove("CMAKE_INSTALL_PREFIX");
+    }
     cache_var.insert(
         "CMAKE_CONFIGURATION_TYPES".to_string(),
         Value::String(build_config.to_string()),
@@ -365,8 +383,8 @@ fn update_dev_preset_from_base(
     }
 
     Ok(DevPresetBaseUpdateResult {
-        binary_dir,
-        install_dir,
+        binary_dir: binary_dir.to_string(),
+        install_dir: install_dir.to_string(),
         cmake_generator,
     })
 }
@@ -384,16 +402,10 @@ fn check_preset_conditions(
     if !has_matching_generator {
         return false;
     }
-    if preset.binary_dir.is_none() {
-        return false;
-    }
     let cache_vars = match &preset.cache_variables {
         Some(vars) => vars,
         None => return false,
     };
-    if !cache_vars.contains_key("CMAKE_INSTALL_PREFIX") {
-        return false;
-    }
     let has_matching_configuration_type = cache_vars
         .get("CMAKE_CONFIGURATION_TYPES")
         .and_then(|v| v.as_str())
@@ -430,7 +442,7 @@ fn find_based_preset(
         }
     }
     return err_loc!(
-        "No suitable CMake preset found for config '{}'. Required: generator containing '{}', binaryDir, CMAKE_INSTALL_PREFIX, and either CMAKE_CONFIGURATION_TYPES containing '{}' or CMAKE_BUILD_TYPE equal to '{}'",
+        "No suitable CMake preset found for config '{}'. Required: generator containing '{}' and either CMAKE_CONFIGURATION_TYPES containing '{}' or CMAKE_BUILD_TYPE equal to '{}'",
         build_config,
         cmake_generator_keyword,
         build_config,
@@ -807,6 +819,70 @@ mod tests {
                 .unwrap()
                 .contains_key("CMAKE_INSTALL_PREFIX")
         );
+    }
+
+    #[test]
+    fn update_dev_preset_fills_missing_directories_independently() {
+        for (has_binary_dir, has_install_dir) in [(false, false), (true, false), (false, true)] {
+            let (presets, mut user_presets) =
+                cmake_presets::parse_cmake_presets(&fixture_repo("without_user")).unwrap();
+            {
+                let mut base = presets.configure_presets[0].borrow_mut();
+                base.binary_dir = has_binary_dir.then(|| "custom-build".to_string());
+                let cache = base.cache_variables.as_mut().unwrap();
+                if has_install_dir {
+                    cache.insert("CMAKE_INSTALL_PREFIX".to_string(), "custom-install".into());
+                } else {
+                    cache.remove("CMAKE_INSTALL_PREFIX");
+                }
+            }
+            user_presets
+                .configure_presets
+                .push(RefCell::new(ConfigurePreset::new_with_name(
+                    DEV_PRESET_NAME,
+                )));
+            let dev_idx = user_presets.configure_presets.len() - 1;
+            let result = update_dev_preset_from_base(
+                &presets,
+                &mut user_presets,
+                dev_idx,
+                "Debug",
+                "Visual Studio",
+                None,
+                &[],
+            )
+            .unwrap();
+
+            assert_eq!(
+                result.binary_dir,
+                if has_binary_dir {
+                    "custom-build"
+                } else {
+                    DEFAULT_BINARY_DIR
+                }
+            );
+            assert_eq!(
+                result.install_dir,
+                if has_install_dir {
+                    "custom-install"
+                } else {
+                    DEFAULT_INSTALL_DIR
+                }
+            );
+            let dev = user_presets.configure_presets[dev_idx].borrow();
+            assert_eq!(
+                dev.binary_dir.as_deref(),
+                (!has_binary_dir).then_some(DEFAULT_BINARY_DIR)
+            );
+            assert_eq!(
+                dev.cache_variables
+                    .as_ref()
+                    .unwrap()
+                    .get("CMAKE_INSTALL_PREFIX")
+                    .and_then(Value::as_str),
+                (!has_install_dir).then_some(DEFAULT_INSTALL_DIR)
+            );
+        }
     }
 
     #[test]
