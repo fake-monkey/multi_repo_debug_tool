@@ -1,9 +1,10 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::stable_packages::{self, PackageBinding};
-use crate::task::{CoreTask, TaskMeta};
+use crate::task::{IncrementalTask, TaskMeta};
 use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
 use path_absolutize::Absolutize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::fs;
@@ -574,12 +575,25 @@ impl TaskMeta for CMakeConfigureTask {
     }
 }
 
-impl CoreTask for CMakeConfigureTask {
+/// 预留的配置任务指纹：当前只记录、不参与跳过判定，是否配置仍由 `--cmake` / `--cmake-fresh` 决定。
+///
+/// 后续需要自动判定时，把「决定是否需要重新配置」的已解析输入加进这里，再在 `execute`
+/// 中比对 `last_fingerprint`。注意不要据此提前改写 `cmake_configure` 的执行条件。
+#[derive(Serialize, Deserialize)]
+pub struct CMakeConfigureFingerprint {}
+
+impl IncrementalTask for CMakeConfigureTask {
     type Input<'a> = CMakeConfigureInput;
     type Output = CMakeConfigureOutput;
+    type Fingerprint = CMakeConfigureFingerprint;
 
-    fn execute(&self, input: Self::Input<'_>) -> anyhow::Result<Self::Output> {
-        cmake_configure(&input.repo_config, &input.dependencies, &self.vs_dev_env)
+    fn execute(
+        &self,
+        input: Self::Input<'_>,
+        _last_fingerprint: &anyhow::Result<Self::Fingerprint>,
+    ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
+        let output = cmake_configure(&input.repo_config, &input.dependencies, &self.vs_dev_env)?;
+        Ok((output, CMakeConfigureFingerprint {}))
     }
 }
 

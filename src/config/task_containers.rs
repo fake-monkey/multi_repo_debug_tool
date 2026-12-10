@@ -217,8 +217,8 @@ fn select_package_bindings(
     Ok(bindings.into_values().collect())
 }
 
-impl DataContainer<CMakeConfigureTask> for FileConfig {
-    fn get_input(&self, repo_name: &str, _task_id: &str) -> anyhow::Result<CMakeConfigureInput> {
+impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
+    fn get_input(&self, repo_name: &str) -> anyhow::Result<CMakeConfigureInput> {
         // 从 graph 获得当前节点的所有依赖项
         let graph = &self.dependency_topological_info.graph;
         let name = repo_name;
@@ -264,12 +264,7 @@ impl DataContainer<CMakeConfigureTask> for FileConfig {
             dependencies,
         })
     }
-    fn save_output(
-        &mut self,
-        repo_name: &str,
-        _task_id: &str,
-        output: CMakeConfigureOutput,
-    ) -> anyhow::Result<()> {
+    fn save_output(&mut self, repo_name: &str, output: CMakeConfigureOutput) -> anyhow::Result<()> {
         self.set_cmake_executor_output(repo_name, output)?;
         Ok(())
     }
