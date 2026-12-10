@@ -120,13 +120,15 @@ impl DataContainer<ConanInstallTask> for FileConfig {
                 package.exports.iter().all(|export| package.root.join(&export.config).is_file())
             })
         });
-        let toolchain_available = repo_config.conan_toolchain_managed_by_cmake
-            || cache.get_abs_path(&cache.conan_toolchain_path).is_file();
+        // 只在本工具负责注入 toolchain 时，才需要保证上次记录的文件仍然存在；
+        // 托管给项目时该文件不由本工具维护，无从校验，也就不作为重装依据。
+        let toolchain_missing = !repo_config.conan_toolchain_managed_by_cmake
+            && !cache.get_abs_path(&cache.conan_toolchain_path).is_file();
         Ok(ConanInstallInput {
             repo_dir: cache.repo_dir.clone(),
             extra_options,
             need_update: self.need_conan_install_update,
-            need_install: self.need_conan_install || !cached || !toolchain_available,
+            need_install: self.need_conan_install || !cached || toolchain_missing,
         })
     }
 
