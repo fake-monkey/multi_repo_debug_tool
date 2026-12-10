@@ -1,17 +1,9 @@
-use crate::HashType;
-use crate::conanfile;
-use crate::task::{IncrementalTask, TaskMeta};
+use crate::stable_packages::{PackageRoot, discover_exports};
+use crate::task::{CoreTask, TaskMeta};
 use diag_trace::command_execution::print_command_force;
-use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc};
-use log::info;
+use diag_trace::{self as diag, LocContextExt, anyhow_loc};
 use serde_json::Value;
-use std::{
-    collections::hash_map::DefaultHasher,
-    fs,
-    hash::{Hash, Hasher},
-    path::PathBuf,
-    process::Command,
-};
+use std::{path::PathBuf, process::Command};
 
 pub struct ConanInstallInput {
     pub repo_dir: PathBuf,
@@ -20,22 +12,54 @@ pub struct ConanInstallInput {
     pub need_update: bool,
 }
 
+/// Files and package exports produced by one successful Conan install.
 pub struct ConanInstallOutput {
-    pub conan_toolchain_path: Option<PathBuf>,
-    pub new_conan_toolchain_hash: Option<HashType>,
+    pub toolchain_path: Option<PathBuf>,
+    pub packages: Vec<PackageRoot>,
 }
 
 pub struct ConanInstallTask {}
 
-fn extract_generators_folder(stdout: &[u8]) -> Option<PathBuf> {
-    let text = String::from_utf8_lossy(stdout);
-    let json = serde_json::from_str::<Value>(&text).ok()?;
-    json.get("graph")?
-        .get("nodes")?
-        .get("0")?
-        .get("generators_folder")?
-        .as_str()
-        .map(|s| PathBuf::from(s))
+fn parse_install_output(stdout: &[u8]) -> anyhow::Result<ConanInstallOutput> {
+    let json: Value = serde_json::from_slice(stdout)?;
+    let nodes = json["graph"]["nodes"]
+        .as_object()
+        .ok_or_else(|| anyhow_loc!("Missing Conan dependency graph in install output"))?;
+    let toolchain_path = nodes
+        .get("0")
+        .and_then(|root| root["generators_folder"].as_str())
+        .map(|folder| PathBuf::from(folder).join("conan_toolchain.cmake"))
+        .filter(|path| path.is_file());
+    let mut packages = Vec::new();
+    // serde_json orders object keys lexically. Conan numbers nodes in graph order.
+    let mut ordered: Vec<_> = nodes.iter().collect();
+    ordered.sort_by_key(|(id, _)| id.parse::<u64>().unwrap_or(u64::MAX));
+    for (_, node) in ordered {
+        if node["context"] != "host" || node["recipe"] == "Editable" || node["binary"] == "Editable"
+        {
+            continue;
+        }
+        let Some(folder) = node["package_folder"].as_str() else {
+            continue;
+        };
+        let name = node["name"]
+            .as_str()
+            .ok_or_else(|| anyhow_loc!("Missing name for Conan package {}", node["ref"]))?;
+        let root = PathBuf::from(folder);
+        let exports = discover_exports(&root).with_loc_context(|| {
+            format!(
+                "Failed to discover CMake exports for Conan package {}",
+                node["ref"]
+            )
+        })?;
+        if !exports.is_empty() {
+            packages.push(PackageRoot { name: name.to_owned(), root, exports });
+        }
+    }
+    Ok(ConanInstallOutput {
+        toolchain_path,
+        packages,
+    })
 }
 
 /// Keep native options opaque; the JSON output remains the source of generated paths.
@@ -51,65 +75,15 @@ fn conan_install_command(input: &ConanInstallInput) -> Command {
     command
 }
 
-pub fn conan_install(
-    install_input: &ConanInstallInput,
-    last_fingerprint: &anyhow::Result<HashType>,
-) -> anyhow::Result<(ConanInstallOutput, HashType)> {
-    let repo_dir = &install_input.repo_dir;
-
-    // 通过 conanfile.get_conanfile_content 获得 conanfile 路径，并计算hash
-    let conanfile_content = conanfile::get_conanfile_content(repo_dir)?;
-    let mut hasher = DefaultHasher::new();
-    conanfile_content.hash(&mut hasher);
-    install_input.extra_options.hash(&mut hasher);
-    let new_conanfile_hash = hasher.finish();
-
-    // Local input changes require another install. Checking for remote updates is opt-in.
-    let fingerprint_changed = match last_fingerprint {
-        Ok(fingerprint) => new_conanfile_hash != *fingerprint,
-        Err(_) => true,
-    };
-
-    let need_install = install_input.need_install || install_input.need_update || fingerprint_changed;
-
-    let (new_conan_toolchain_hash, conan_toolchain_path) = if need_install {
-        let mut command = conan_install_command(install_input);
-        print_command_force(&command);
-        let cmd_output = diag::command_execution::execute_and_print_output_force(&mut command)
-            .with_loc_context(|| "conan install 命令执行失败")?;
-        let generators_folder = extract_generators_folder(&cmd_output.stdout)
-            .ok_or_else(|| anyhow_loc!("Failed to extract generators folder from conan output"))?;
-
-        let conan_toolchain_path = generators_folder.join("conan_toolchain.cmake");
-        info!("Conan toolchain path: {}", &conan_toolchain_path.display());
-
-        if conan_toolchain_path.exists() {
-            let content = fs::read_to_string(&conan_toolchain_path).with_loc_context(|| {
-                format!(
-                    "Failed to read conan toolchain file for hash calculation: {}",
-                    conan_toolchain_path.display()
-                )
-            })?;
-            let mut hasher = DefaultHasher::new();
-            content.hash(&mut hasher);
-            (Some(hasher.finish()), Some(conan_toolchain_path))
-        } else {
-            return err_loc!(
-                "Conan toolchain file not found at expected path: {:?}",
-                conan_toolchain_path
-            );
-        }
-    } else {
-        (None, None)
-    };
-
-    Ok((
-        ConanInstallOutput {
-            conan_toolchain_path,
-            new_conan_toolchain_hash: new_conan_toolchain_hash,
-        },
-        new_conanfile_hash,
-    ))
+fn conan_install(input: &ConanInstallInput) -> anyhow::Result<Option<ConanInstallOutput>> {
+    if !input.need_install && !input.need_update {
+        return Ok(None);
+    }
+    let mut command = conan_install_command(input);
+    print_command_force(&command);
+    let output = diag::command_execution::execute_and_print_output_force(&mut command)
+        .with_loc_context(|| "conan install 命令执行失败")?;
+    parse_install_output(&output.stdout).map(Some)
 }
 
 impl TaskMeta for ConanInstallTask {
@@ -118,23 +92,50 @@ impl TaskMeta for ConanInstallTask {
     }
 }
 
-impl IncrementalTask for ConanInstallTask {
+impl CoreTask for ConanInstallTask {
     type Input<'a> = ConanInstallInput;
-    type Output = ConanInstallOutput;
-    type Fingerprint = HashType;
+    type Output = Option<ConanInstallOutput>;
 
-    fn execute<'a>(
-        &self,
-        input: Self::Input<'a>,
-        last_fingerprint: &anyhow::Result<Self::Fingerprint>,
-    ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
-        conan_install(&input, last_fingerprint)
+    fn execute(&self, input: Self::Input<'_>) -> anyhow::Result<Self::Output> {
+        conan_install(&input)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_host_packages_in_numeric_graph_order() -> anyhow::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("repo-debug-graph-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        let path = directory.join("WidgetConfig.cmake");
+        std::fs::write(&path, "")?;
+        crate::stable_packages::write_manifest(&directory)?;
+        let json = serde_json::json!({ "graph": { "nodes": {
+            "0": { "context": "host", "package_folder": null },
+            "10": { "context": "host", "name": "widget_bundle", "package_folder": directory.join(".") },
+            "2": { "context": "host", "name": "widget", "package_folder": directory },
+            "1": { "context": "build", "package_folder": "unavailable-build-package" },
+            "3": { "context": "host", "recipe": "Editable", "package_folder": "unavailable-editable" }
+        } } });
+        let parsed = parse_install_output(&serde_json::to_vec(&json)?)?;
+        assert_eq!(parsed.packages.len(), 2);
+        assert_eq!(parsed.packages[0].root.as_os_str(), directory.as_os_str());
+        assert_eq!(
+            parsed.packages[1].root.as_os_str(),
+            directory.join(".").as_os_str()
+        );
+        assert_eq!(
+            parsed.packages[0].exports[0].config,
+            PathBuf::from("WidgetConfig.cmake")
+        );
+        std::fs::remove_file(path)?;
+        std::fs::remove_file(directory.join("conanmanifest.txt"))?;
+        std::fs::remove_dir(directory)?;
+        Ok(())
+    }
 
     #[test]
     fn install_command_uses_native_output_defaults_and_preserves_arguments() {
@@ -154,8 +155,7 @@ mod tests {
         input.need_update = true;
         assert_eq!(args(&input), ["install", ".", "--format=json", "--update"]);
         input.need_update = false;
-        input.extra_options =
-            vec!["--output-folder".into(), "path with spaces".into()];
+        input.extra_options = vec!["--output-folder".into(), "path with spaces".into()];
         assert_eq!(
             args(&input),
             [
@@ -165,12 +165,6 @@ mod tests {
                 "--output-folder",
                 "path with spaces"
             ]
-        );
-        assert_eq!(
-            extract_generators_folder(
-                br#"{"graph":{"nodes":{"0":{"generators_folder":"actual/generators"}}}}"#
-            ),
-            Some(PathBuf::from("actual/generators"))
         );
     }
 }

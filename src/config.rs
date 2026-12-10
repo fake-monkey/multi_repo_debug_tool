@@ -1,8 +1,8 @@
 mod task_containers;
 
-use crate::HashType;
 use crate::cli::RunArgs;
-use crate::cmake_configure::{CMakeConfigureOutput, CMakePackageConfig};
+use crate::cmake_configure::CMakeConfigureOutput;
+use crate::stable_packages::PackageRoot;
 use crate::compile_commands::CompileCommandsConfig;
 use crate::conanfile::{DependencyQueryInput, DependencyTopologicalInfo};
 use crate::repo::{self};
@@ -22,12 +22,8 @@ pub struct InterruptRepoCache {
     #[serde(skip)]
     pub repo_dir: PathBuf,
 
-    /// 由于某些cmake过程会修改conan_toolchain.cmake文件，
-    /// 导致直接读取文件生成的hash总是会触发cmake fresh，
-    /// 所以这里统一以conan install任务执行的结果记为conan_toolchain.cmake文件的hash值。
-    conan_toolchain_hash: HashType,
-
     pub conan_toolchain_path: PathBuf,
+    pub conan_packages: HashMap<String, Vec<PackageRoot>>,
 
     /// 是否执行 cmake，其实不是中断数据，而是 cli 参数解析结果
     #[serde(skip)]
@@ -48,20 +44,12 @@ pub struct InterruptRepoCache {
     /// 可直接访问的cmake install目录
     pub install_prefix: PathBuf,
 
-    pub cmake_packages: Vec<CMakePackageConfig>,
+    pub cmake_packages: HashMap<String, Vec<PackageRoot>>,
 
     pub task_fingerprints: HashMap<String, serde_json::Value>,
 }
 
 impl InterruptRepoCache {
-    fn set_cmake_packages(&mut self, mut packages: Vec<CMakePackageConfig>) -> anyhow::Result<()> {
-        for package in &mut packages {
-            package.directory = self.get_rel_path(&package.directory)?;
-        }
-        self.cmake_packages = packages;
-        Ok(())
-    }
-
     fn get_abs_path(&self, relative_path: &PathBuf) -> PathBuf {
         self.repo_dir.join(relative_path)
     }
@@ -89,6 +77,7 @@ impl InterruptRepoCache {
 #[derive(Deserialize, Serialize, Default)]
 pub struct InterruptCache {
     pub interrupt_repo_cache: HashMap<String, RefCell<InterruptRepoCache>>,
+    pub completed_build_config: String,
     // 第一层是任务，第二层是仓库名称
     pub completed_tasks: HashMap<String, HashSet<String>>,
 }
@@ -454,19 +443,6 @@ impl FileConfig {
         }
     }
 
-    pub fn get_cmake_packages(&self, name: &str) -> anyhow::Result<Vec<CMakePackageConfig>> {
-        let cache = self.get_interrupt_repo_cache(name)?;
-        let cache = cache.borrow();
-        Ok(cache
-            .cmake_packages
-            .iter()
-            .map(|package| CMakePackageConfig {
-                name: package.name.clone(),
-                directory: cache.get_abs_path(&package.directory),
-            })
-            .collect())
-    }
-
     pub fn set_cmake_executor_output(
         &self,
         name: &str,
@@ -517,6 +493,13 @@ impl FileConfig {
     pub fn clear_progress_data(&mut self) {
         let interrupt_cache = &mut self.interrupt_cache;
         interrupt_cache.completed_tasks.clear();
+    }
+
+    pub fn prepare_progress(&mut self, resume: bool) {
+        if !resume || self.interrupt_cache.completed_build_config != self.config {
+            self.clear_progress_data();
+        }
+        self.interrupt_cache.completed_build_config.clone_from(&self.config);
     }
 }
 

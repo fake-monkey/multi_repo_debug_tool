@@ -1,7 +1,7 @@
 [package]
 name = "repo_debug"
 description = "Windows + CMake Presets + Conan 多仓库本地联调工具"
-version = "2.0.0-local.1"
+version = "2.0.0-local.2"
 edition = "2024"
 
 [dependencies]
@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "fast-rng", "v5"] }
 walkdir = "2"
+md5 = "0.8"
 log = "0.4"
 anyhow = "1"
 colored = "3"
@@ -29,6 +30,9 @@ job-guard = { workspace = true }
 unified-access = { workspace = true }
 vs-clang-power-tools = { workspace = true }
 git_tool = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = "1"
 
 [build-dependencies]
 winres = "0.1"

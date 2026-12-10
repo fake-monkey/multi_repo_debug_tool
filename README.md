@@ -6,7 +6,7 @@
 - 读取配置并自动准备仓库
 - 根据 Conan 依赖关系做拓扑排序并按顺序执行任务
 - 支持中断恢复（`--continue`）
-- 支持增量跳过（Conan/CMake/compile_commands）
+- 复用上次的 Conan 包结果，按需运行 CMake 配置和编译数据库生成
 - 构建遇到 LNK/OBJ 相关错误时，自动执行针对性重试修复（仅影响出错项目）
 - 支持合并多个仓库的 `.sln`，便于单窗口调试
 - 支持 `each` 子命令对所有参与仓库批量执行同一命令
@@ -87,6 +87,10 @@ repo_debug -c .\multi_repo_debug_param.json --cmake-fresh --conan-update
 ## 3. 常见使用场景
 
 ### 3.1 日常调试前编译（无需 Conan/CMake 刷新）
+
+包的稳定目录为 `build/conan_installed/<构建配置名的 MD5>/<Conan 包名>`。同一个包在本地联调和 Conan 缓存之间切换时沿用该路径。首次配置消费方时，使用 `--cmake` 生成构建文件。包的 CMake 导出、预设或工具链发生变化时，手动传 `--cmake`。需要清空 CMake 配置缓存时，显式传 `--cmake-fresh`。
+
+稳定目录部署可能更新共享 Conan 包文件的修改时间。其他工作区若消费同一个文件，也可能因此重新编译。
 
 ```bash
 repo_debug -c .\multi_repo_debug_param.json

@@ -3,12 +3,13 @@ use crate::cmake_build_install::{BuildInstallInput, BuildInstallOutput, BuildIns
 use crate::cmake_configure::{CMakeConfigureInfo, CMakeConfigureInput, CMakeConfigureOutput, CMakeConfigureTask};
 use crate::compile_commands::{CompileCommandsInput, CompileCommandsTask};
 use crate::conan_executor::{ConanInstallInput, ConanInstallOutput, ConanInstallTask};
+use crate::stable_packages::{PackageBinding, PackageRoot};
 use crate::task::{
     DataContainer, DataContainerBase, FingerprintProvider, IncrementalDataContainer,
 };
 use diag_trace::{anyhow_loc, err_loc};
 use petgraph::visit::Dfs;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 impl FileConfig {
     // Task inputs own configuration composition; executors only receive resolved arguments.
@@ -20,21 +21,16 @@ impl FileConfig {
         let repo_config = self.get_repo_config(name)?;
 
         let cache_borrow = cache.borrow();
-        // 如果 Conan 重新安装且 toolchain 内容变化，需要强制 cmake fresh
-        // 这里用「新 hash」对比「上次缓存的 hash」来判断是否变化
         let need_cmake_fresh = cache_borrow.need_cmake_fresh;
 
         let conan_toolchain_path = if repo_config.conan_toolchain_managed_by_cmake {
             None
         } else {
-            let conan_toolchain_path =
-                cache_borrow.get_abs_path(&cache_borrow.conan_toolchain_path);
-            if conan_toolchain_path.as_os_str().is_empty() {
-                return err_loc!(
-                    "Conan toolchain path is empty while external toolchain injection is enabled"
-                );
+            let path = cache_borrow.get_abs_path(&cache_borrow.conan_toolchain_path);
+            if !path.is_file() {
+                return err_loc!("No generated Conan toolchain for '{}'", name);
             }
-            Some(conan_toolchain_path)
+            Some(path)
         };
 
         let mut extra_cmake_configure_options = self.common_cmake_configure_options.clone();
@@ -46,7 +42,6 @@ impl FileConfig {
             need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
             need_cmake_fresh,
             conan_toolchain_path,
-            conan_toolchain_hash: cache_borrow.conan_toolchain_hash,
             extra_options: extra_cmake_configure_options,
             cmake_generator_keyword: repo_config.cmake_generator_keyword.clone(),
         })
@@ -114,45 +109,97 @@ impl FingerprintProvider for FileConfig {
     }
 }
 
-impl IncrementalDataContainer<ConanInstallTask> for FileConfig {
-    fn get_input(&self, name: &str) -> anyhow::Result<ConanInstallInput> {
-        let cache = self.get_interrupt_repo_cache(name)?;
-
-        let repo_dir = &cache.borrow().repo_dir;
-
+impl DataContainer<ConanInstallTask> for FileConfig {
+    fn get_input(&self, name: &str, _task_id: &str) -> anyhow::Result<ConanInstallInput> {
+        let cache = self.get_interrupt_repo_cache(name)?.borrow();
         let repo_config = self.get_repo_config(name)?;
-
-        let extra_conan_install_options = {
-            let mut options = self.common_conan_install_options.clone();
-            options.extend(repo_config.extra_conan_install_options.clone());
-            options
-        };
+        let mut extra_options = self.common_conan_install_options.clone();
+        extra_options.extend(repo_config.extra_conan_install_options.clone());
+        let cached = cache.conan_packages.get(&self.config).is_some_and(|packages| {
+            packages.iter().all(|package| {
+                package.exports.iter().all(|export| package.root.join(&export.config).is_file())
+            })
+        });
+        let toolchain_available = repo_config.conan_toolchain_managed_by_cmake
+            || cache.get_abs_path(&cache.conan_toolchain_path).is_file();
         Ok(ConanInstallInput {
-            repo_dir: repo_dir.clone(),
-            extra_options: extra_conan_install_options,
+            repo_dir: cache.repo_dir.clone(),
+            extra_options,
             need_update: self.need_conan_install_update,
-            need_install: self.need_conan_install || self.need_conan_install_update,
+            need_install: self.need_conan_install || !cached || !toolchain_available,
         })
     }
 
-    fn save_output(&mut self, repo_name: &str, output: ConanInstallOutput) -> anyhow::Result<()> {
-        let cache = self.get_interrupt_repo_cache(repo_name)?;
-
-        let mut repo_cache = cache.borrow_mut();
-        if output.conan_toolchain_path.is_some() {
-            repo_cache.conan_toolchain_path =
-                repo_cache.get_rel_path(&output.conan_toolchain_path.as_ref().unwrap())?;
+    fn save_output(
+        &mut self,
+        repo_name: &str,
+        _task_id: &str,
+        output: Option<ConanInstallOutput>,
+    ) -> anyhow::Result<()> {
+        if let Some(install) = output {
+            let mut cache = self.get_interrupt_repo_cache(repo_name)?.borrow_mut();
+            if let Some(path) = install.toolchain_path {
+                cache.conan_toolchain_path = cache.get_rel_path(&path)?;
+            }
+            cache.conan_packages.insert(self.config.clone(), install.packages);
         }
-        repo_cache.conan_toolchain_hash = output
-            .new_conan_toolchain_hash
-            .unwrap_or(repo_cache.conan_toolchain_hash);
-
         Ok(())
     }
 }
 
-impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
-    fn get_input(&self, repo_name: &str) -> anyhow::Result<CMakeConfigureInput> {
+fn select_package_bindings(
+    roots: Vec<PackageRoot>,
+    conan_packages: &[PackageRoot],
+) -> anyhow::Result<Vec<PackageBinding>> {
+    let mut local_names = HashSet::new();
+    let mut bindings: BTreeMap<String, PackageBinding> = BTreeMap::new();
+    for package in roots {
+        local_names.insert(package.name.to_ascii_lowercase());
+        let package_name = conan_packages.iter().find(|conan| conan.name.eq_ignore_ascii_case(&package.name))
+            .map_or(&package.name, |conan| &conan.name);
+        for export in package.exports {
+            let binding = PackageBinding {
+                package_name: package_name.clone(),
+                root: package.root.clone(),
+                export,
+            };
+            let name = binding.export.name.clone();
+            match bindings.entry(name) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(binding);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &binding => {}
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if entry.get().root == binding.root
+                        && entry.get().export.config.parent() == binding.export.config.parent() => {}
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    let first = entry.get();
+                    return err_loc!("Local CMake package '{}' is exported by both '{}' and '{}'",
+                        entry.key(), first.root.join(&first.export.config).display(),
+                        binding.root.join(&binding.export.config).display());
+                }
+            }
+        }
+    }
+    // Source selection is per Conan package. Never mix exports from two roots of the same package.
+    // Across Conan packages, keep the first CMake export in graph order and Config path order.
+    for package in conan_packages {
+        if local_names.contains(&package.name.to_ascii_lowercase()) {
+            continue;
+        }
+        for export in &package.exports {
+            bindings.entry(export.name.clone()).or_insert_with(|| PackageBinding {
+                package_name: package.name.clone(),
+                root: package.root.clone(),
+                export: export.clone(),
+            });
+        }
+    }
+    Ok(bindings.into_values().collect())
+}
+
+impl DataContainer<CMakeConfigureTask> for FileConfig {
+    fn get_input(&self, repo_name: &str, _task_id: &str) -> anyhow::Result<CMakeConfigureInput> {
         // 从 graph 获得当前节点的所有依赖项
         let graph = &self.dependency_topological_info.graph;
         let name = repo_name;
@@ -181,17 +228,23 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
             if !self.is_dependency_enabled_in_config(dep_name) {
                 continue;
             }
-            all_dep_info.extend(self.get_cmake_packages(dep_name)?);
+            let cache = self.get_interrupt_repo_cache(dep_name)?.borrow();
+            if let Some(packages) = cache.cmake_packages.get(&self.config) {
+                all_dep_info.extend(packages.iter().cloned());
+            }
         }
 
-        all_dep_info.sort();
+        let cache = self.get_interrupt_repo_cache(name)?.borrow();
+        let packages = cache.conan_packages.get(&self.config)
+            .ok_or_else(|| anyhow_loc!("No Conan install result for '{}' ({})", name, self.config))?;
+        let dependencies = select_package_bindings(all_dep_info, packages)?;
         let cmake_executor_info = self.get_cmake_executor_info(name)?;
         Ok(CMakeConfigureInput {
             repo_config: cmake_executor_info,
-            dependencies: all_dep_info,
+            dependencies,
         })
     }
-    fn save_output(&mut self, repo_name: &str, output: CMakeConfigureOutput) -> anyhow::Result<()> {
+    fn save_output(&mut self, repo_name: &str, _task_id: &str, output: CMakeConfigureOutput) -> anyhow::Result<()> {
         self.set_cmake_executor_output(repo_name, output)?;
         Ok(())
     }
@@ -224,11 +277,16 @@ impl DataContainer<BuildInstallTask> for FileConfig {
         &mut self,
         name: &str,
         _task_id: &str,
-        output: BuildInstallOutput,
+        output: Option<BuildInstallOutput>,
     ) -> anyhow::Result<()> {
         let cache = self.get_interrupt_repo_cache(name)?;
 
-        cache.borrow_mut().set_cmake_packages(output.cmake_packages)?;
+        let packages = output.into_iter().map(|install| PackageRoot {
+            name: name.to_owned(),
+            root: install.install_prefix,
+            exports: install.exports,
+        }).collect();
+        cache.borrow_mut().cmake_packages.insert(self.config.clone(), packages);
         Ok(())
     }
 }
@@ -264,6 +322,37 @@ mod tests {
     use crate::repo_config::RepoConfig;
     use std::cell::RefCell;
     use std::path::PathBuf;
+
+    #[test]
+    fn local_package_replaces_the_whole_conan_package() -> anyhow::Result<()> {
+        use crate::stable_packages::PackageExport;
+
+        let package = |name: &str, root: &str, exports: &[&str]| PackageRoot {
+            name: name.into(),
+            root: root.into(),
+            exports: exports.iter().map(|name| PackageExport {
+                name: (*name).into(),
+                config: format!("cmake/{name}Config.cmake").into(),
+            }).collect(),
+        };
+        let conan = [
+            package("foo", "cache/foo", &["Alpha", "Beta"]),
+            package("bar", "cache/bar", &["Bar"]),
+        ];
+        let selected = select_package_bindings(vec![package("Foo", "install/foo", &["Alpha"])], &conan)?;
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].export.name, "Alpha");
+        assert_eq!(selected[0].package_name, "foo");
+        assert_eq!(selected[0].root, PathBuf::from("install/foo"));
+        assert_eq!(selected[1].export.name, "Bar");
+
+        let restored = select_package_bindings(Vec::new(), &conan)?;
+        assert_eq!(restored[0].package_name, selected[0].package_name);
+        assert_eq!(restored[0].export.config, selected[0].export.config);
+        assert_eq!(restored[0].root, PathBuf::from("cache/foo"));
+        assert!(restored.iter().any(|binding| binding.export.name == "Beta"));
+        Ok(())
+    }
 
     #[test]
     fn action_inputs_merge_common_before_repository_options() {
@@ -304,9 +393,10 @@ mod tests {
             input.extra_options,
             ["--parallel", "4", "--verbose"]
         );
-        let conan = <FileConfig as IncrementalDataContainer<ConanInstallTask>>::get_input(
+        let conan = <FileConfig as DataContainer<ConanInstallTask>>::get_input(
             &file_config,
             "app",
+            "conan_install",
         )
         .unwrap();
         assert_eq!(

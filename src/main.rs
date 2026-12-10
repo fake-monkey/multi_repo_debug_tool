@@ -24,6 +24,8 @@ use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+mod stable_packages;
+
 use cli::{Cli, ConfigCommand, RepoCommand, RunArgs};
 use cmake_build_install::BuildInstallTask;
 use cmake_configure::CMakeConfigureTask;
@@ -214,8 +216,8 @@ fn run(cli_args: &RunArgs) -> anyhow::Result<()> {
     let mut runtime_ctx = prepare_runtime_ctx(cli_args)?;
     let topological_info = build_and_print_topology(&runtime_ctx)?;
 
-    if !cli_args.is_continue && !cli_args.check_only {
-        runtime_ctx.clear_progress_data();
+    if !cli_args.check_only {
+        runtime_ctx.prepare_progress(cli_args.is_continue);
     }
     runtime_ctx.update_cli_param(cli_args)?;
     // 这里必须保存一次，以防后续步骤失败或跳过时，设置参数仍然可以起作用

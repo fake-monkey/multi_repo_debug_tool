@@ -1,17 +1,12 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
-use crate::{
-    HashType,
-    task::{IncrementalTask, TaskMeta},
-};
+use crate::stable_packages::{self, PackageBinding};
+use crate::task::{CoreTask, TaskMeta};
 use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
 use path_absolutize::Absolutize;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::{
     collections::BTreeMap,
@@ -45,7 +40,6 @@ fn parse_cmake_project_name_from_cache(build_dir: &Path) -> anyhow::Result<Strin
 }
 
 struct DevPresetUpdateResult {
-    new_cmake_user_presets_hasher: DefaultHasher,
     binary_dir: PathBuf,
     install_dir: PathBuf,
     dev_preset_name: String,
@@ -55,7 +49,6 @@ struct DevPresetUpdateResult {
 struct DevPresetBaseUpdateResult {
     binary_dir: String,
     install_dir: String,
-    base_idx: usize,
     cmake_generator: String,
 }
 
@@ -192,7 +185,6 @@ fn prepare_dev_preset(
     let DevPresetBaseUpdateResult {
         binary_dir: raw_binary_dir,
         install_dir: raw_install_dir,
-        base_idx,
         cmake_generator,
     } = update_dev_preset_from_base(
         &presets,
@@ -230,21 +222,7 @@ fn prepare_dev_preset(
         debug!("No changes to CMake user presets, no need to save");
     }
 
-    let new_hash = {
-        let base_preset = presets.configure_presets[base_idx]
-            .try_borrow()
-            .with_loc_context(|| "Failed to borrow base preset for hash calculation")?;
-        let updated_preset = user_presets.configure_presets[dev_idx]
-            .try_borrow()
-            .with_loc_context(|| "Failed to borrow updated preset for hash calculation")?;
-        let mut hasher = DefaultHasher::new();
-        base_preset.hash(&mut hasher);
-        updated_preset.hash(&mut hasher);
-        hasher
-    };
-
     Ok(DevPresetUpdateResult {
-        new_cmake_user_presets_hasher: new_hash,
         binary_dir,
         install_dir,
         dev_preset_name,
@@ -382,7 +360,6 @@ fn update_dev_preset_from_base(
     Ok(DevPresetBaseUpdateResult {
         binary_dir,
         install_dir,
-        base_idx,
         cmake_generator,
     })
 }
@@ -454,80 +431,33 @@ fn find_based_preset(
     );
 }
 
-fn configure_fingerprint(
-    update_result: &DevPresetUpdateResult,
-    dependencies: &[CMakePackageConfig],
-    extra_options: &[String],
-    conan_toolchain_hash: crate::HashType,
-) -> CMakeConfigureFingerprint {
-    // Package names determine which cached CMake bindings must be cleared.
-    // Their directories are already represented in the generated preset hash.
-    let new_injection_repo_names = dependencies
-        .iter()
-        .map(|package| package.name.as_str())
-        .collect::<BTreeSet<_>>();
-
-    let mut executing_cmake_hasher = update_result.new_cmake_user_presets_hasher.clone();
-    extra_options.hash(&mut executing_cmake_hasher);
-    let executing_cmake_hash = executing_cmake_hasher.finish();
-
-    let mut executing_fresh_hasher = DefaultHasher::new();
-    new_injection_repo_names.hash(&mut executing_fresh_hasher);
-    update_result
-        .cmake_generator
-        .hash(&mut executing_fresh_hasher);
-    let executing_fresh_hash = executing_fresh_hasher.finish();
-
-    CMakeConfigureFingerprint {
-        executing_cmake_hash,
-        executing_fresh_hash,
-        conan_toolchain_hash,
-    }
-}
-
 fn cmake_configure(
     repo_config: &CMakeConfigureInfo,
-    dependencies: &[CMakePackageConfig],
-    last_fingerprint: &anyhow::Result<CMakeConfigureFingerprint>,
+    packages: &[PackageBinding],
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
-) -> anyhow::Result<(CMakeConfigureOutput, CMakeConfigureFingerprint)> {
+) -> anyhow::Result<CMakeConfigureOutput> {
     let repo_path = &repo_config.repo_path;
     let cpp_build_config = repo_config.build_config.as_str();
+    let deployment_started = std::time::Instant::now();
+    let dependencies = stable_packages::deploy(repo_path, cpp_build_config, packages)?;
+    debug!("Stable dependency deployment for '{}' took {:?}",
+        repo_path.display(), deployment_started.elapsed());
     let update_result = prepare_dev_preset(
         &repo_path,
         &cpp_build_config,
         &repo_config.cmake_generator_keyword,
         repo_config.conan_toolchain_path.as_deref(),
-        dependencies,
+        &dependencies,
     )?;
 
     let dev_preset_name = &update_result.dev_preset_name;
-    let new_fingerprint = configure_fingerprint(
-        &update_result,
-        dependencies,
-        &repo_config.extra_options,
-        repo_config.conan_toolchain_hash,
-    );
-
-    let (cmake_hash_changed, fresh_hash_changed, conan_toolchain_changed) = match last_fingerprint {
-        Ok(fingerprint) => (
-            fingerprint.executing_cmake_hash != new_fingerprint.executing_cmake_hash,
-            fingerprint.executing_fresh_hash != new_fingerprint.executing_fresh_hash,
-            fingerprint.conan_toolchain_hash != repo_config.conan_toolchain_hash,
-        ),
-        Err(_) => (true, true, true),
-    };
-    let need_fresh_configure =
-        repo_config.need_cmake_fresh || fresh_hash_changed || conan_toolchain_changed;
-    let need_cmake_configure = repo_config.need_cmake || need_fresh_configure || cmake_hash_changed;
-
-    if need_cmake_configure {
+    if repo_config.need_cmake || repo_config.need_cmake_fresh {
         let mut configure_cmd = std::process::Command::new("cmake");
         configure_cmd
             .arg(format!("--preset={}", dev_preset_name))
             .arg("-Wno-dev")
             .current_dir(&repo_path);
-        if need_fresh_configure {
+        if repo_config.need_cmake_fresh {
             configure_cmd.arg("--fresh");
         }
         let extra_args = &repo_config.extra_options;
@@ -548,7 +478,7 @@ fn cmake_configure(
         );
     } else {
         debug!(
-            "CMake configure skipped for repo '{}' as no changes were made",
+            "CMake configure was not requested for repo '{}'",
             repo_path.display()
         );
     }
@@ -575,16 +505,17 @@ fn cmake_configure(
                 repo_path.display()
             )
         })?;
+    if !cmake_binary_dir.join("CMakeCache.txt").is_file() {
+        return err_loc!("No CMake cache in '{}'. Run repo_debug with --cmake to configure it.",
+            cmake_binary_dir.display());
+    }
     let project_name = parse_cmake_project_name_from_cache(&cmake_binary_dir)?;
-    Ok((
-        CMakeConfigureOutput {
-            cmake_project_name: project_name,
-            install_prefix,
-            cmake_binary_dir,
-            cmake_generator: update_result.cmake_generator,
-        },
-        new_fingerprint,
-    ))
+    Ok(CMakeConfigureOutput {
+        cmake_project_name: project_name,
+        install_prefix,
+        cmake_binary_dir,
+        cmake_generator: update_result.cmake_generator,
+    })
 }
 
 pub struct CMakeConfigureInfo {
@@ -593,7 +524,6 @@ pub struct CMakeConfigureInfo {
     pub need_cmake: bool,
     pub need_cmake_fresh: bool,
     pub conan_toolchain_path: Option<PathBuf>,
-    pub conan_toolchain_hash: HashType,
     pub extra_options: Vec<String>,
     pub cmake_generator_keyword: String,
 }
@@ -607,16 +537,7 @@ pub struct CMakePackageConfig {
 
 pub struct CMakeConfigureInput {
     pub repo_config: CMakeConfigureInfo,
-    pub dependencies: Vec<CMakePackageConfig>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct CMakeConfigureFingerprint {
-    executing_cmake_hash: HashType,
-    /// `toolchain_hash` 的来源比较特殊（只能由专门的 Conan task 计算），
-    /// 为避免配置变更漏检，需要在 fingerprint 中单独记录。
-    conan_toolchain_hash: HashType,
-    executing_fresh_hash: HashType,
+    pub dependencies: Vec<PackageBinding>,
 }
 
 pub struct CMakeConfigureOutput {
@@ -642,23 +563,12 @@ impl TaskMeta for CMakeConfigureTask {
     }
 }
 
-impl IncrementalTask for CMakeConfigureTask {
+impl CoreTask for CMakeConfigureTask {
     type Input<'a> = CMakeConfigureInput;
     type Output = CMakeConfigureOutput;
-    type Fingerprint = CMakeConfigureFingerprint;
 
-    fn execute<'a>(
-        &self,
-        input: Self::Input<'a>,
-        last_fingerprint: &anyhow::Result<Self::Fingerprint>,
-    ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
-        let (output, new_fingerprint) = cmake_configure(
-            &input.repo_config,
-            &input.dependencies,
-            last_fingerprint,
-            &self.vs_dev_env,
-        )?;
-        Ok((output, new_fingerprint))
+    fn execute(&self, input: Self::Input<'_>) -> anyhow::Result<Self::Output> {
+        cmake_configure(&input.repo_config, &input.dependencies, &self.vs_dev_env)
     }
 }
 
@@ -703,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn exported_packages_drive_preset_bindings_and_fingerprints() {
+    fn exported_packages_drive_preset_bindings() {
         let repo = create_test_preset_repo("build", "install");
         let package = |name: &str, dir: &str| CMakePackageConfig {
             name: name.to_owned(),
@@ -714,8 +624,7 @@ mod tests {
         };
 
         let initial = [package("Codec", "codec"), package("widgets", "widgets")];
-        let preset = prepare(&initial).unwrap();
-        let original = configure_fingerprint(&preset, &initial, &[], 0);
+        prepare(&initial).unwrap();
         let (_, user_presets) = cmake_presets::parse_cmake_presets(&repo).unwrap();
         let dev = user_presets.configure_presets.iter()
             .find(|preset| preset.borrow().name == DEV_PRESET_NAME).unwrap().borrow();
@@ -725,15 +634,6 @@ mod tests {
             let directory = convert_to_cmake_path(&package.directory).unwrap();
             assert_eq!(serde_json::to_value(&vars[&key]).unwrap(), serde_json::json!(directory));
         }
-
-        let moved = [package("Codec", "other"), package("widgets", "widgets")];
-        let changed = configure_fingerprint(&prepare(&moved).unwrap(), &moved, &[], 0);
-        assert_ne!(original.executing_cmake_hash, changed.executing_cmake_hash);
-        assert_eq!(original.executing_fresh_hash, changed.executing_fresh_hash);
-
-        let renamed = [package("Other", "codec"), package("widgets", "widgets")];
-        let changed = configure_fingerprint(&prepare(&renamed).unwrap(), &renamed, &[], 0);
-        assert_ne!(original.executing_fresh_hash, changed.executing_fresh_hash);
 
         let duplicate = [package("Codec", "codec"), package("Codec", "codec")];
         assert!(prepare(&duplicate).is_ok());
