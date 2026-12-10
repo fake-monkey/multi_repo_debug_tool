@@ -32,7 +32,7 @@ use cmake_configure::CMakeConfigureTask;
 use compile_commands::CompileCommandsTask;
 use conan_executor::ConanInstallTask;
 use config::FileConfig;
-use diag_trace::{cli_support, err_loc, LocContextExt};
+use diag_trace::{LocContextExt, cli_support, err_loc};
 
 type HashType = u64;
 type SharedError = std::sync::Arc<dyn StdError + Send + Sync + 'static>;
@@ -59,10 +59,7 @@ fn copy_dll(all_deps: &[String], file_config: &FileConfig) -> anyhow::Result<()>
     Ok(())
 }
 
-fn copy_compile_commands(
-    repo_names: &[String],
-    file_config: &FileConfig,
-) -> anyhow::Result<()> {
+fn copy_compile_commands(repo_names: &[String], file_config: &FileConfig) -> anyhow::Result<()> {
     for repo_name in repo_names {
         if file_config.is_visual_studio_generator(repo_name)?
             && !file_config.compile_commands_config.enabled
@@ -76,14 +73,13 @@ fn copy_compile_commands(
 
         let repo_dir = file_config.get_repo_dir(repo_name)?;
         let cmake_binary_dir = file_config.get_cmake_binary_dir(repo_name)?;
-        let publish_path =
-            compile_commands::publish_compile_commands(&repo_dir, &cmake_binary_dir)
-                .with_loc_context(|| {
-                    format!(
-                        "Failed to publish compile_commands for repo '{}'",
-                        repo_name
-                    )
-                })?;
+        let publish_path = compile_commands::publish_compile_commands(&repo_dir, &cmake_binary_dir)
+            .with_loc_context(|| {
+                format!(
+                    "Failed to publish compile_commands for repo '{}'",
+                    repo_name
+                )
+            })?;
         info!(
             "Published compile_commands for repo '{}' to '{}'",
             repo_name,
@@ -163,7 +159,10 @@ fn print_debug_config_participation(
         .collect();
 
     if !participating.is_empty() {
-        println!("Participating in debug (from config): {}", participating.join(", "));
+        println!(
+            "Participating in debug (from config): {}",
+            participating.join(", ")
+        );
     }
 }
 

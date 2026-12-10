@@ -53,7 +53,11 @@ fn parse_install_output(stdout: &[u8]) -> anyhow::Result<ConanInstallOutput> {
             )
         })?;
         if !exports.is_empty() {
-            packages.push(PackageRoot { name: name.to_owned(), root, exports });
+            packages.push(PackageRoot {
+                name: name.to_owned(),
+                root,
+                exports,
+            });
         }
     }
     Ok(ConanInstallOutput {

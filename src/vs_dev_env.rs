@@ -1,4 +1,4 @@
-use diag_trace::{anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -44,9 +44,9 @@ impl VsDevEnv {
         resolver: impl FnOnce() -> anyhow::Result<Environment>,
     ) -> anyhow::Result<Ref<'_, Environment>> {
         if self.resolved_env.borrow().is_none() {
-            let resolved_env = resolver().with_loc_context(|| {
-                "Failed to generate the Visual Studio developer environment"
-            })?;
+            let resolved_env = resolver().with_loc_context(
+                || "Failed to generate the Visual Studio developer environment",
+            )?;
             *self.resolved_env.borrow_mut() = Some(resolved_env);
         }
 
@@ -335,9 +335,11 @@ mod tests {
         vs_dev_env
             .apply_to_ninja_command("Ninja Multi-Config", &mut ninja_command)
             .unwrap();
-        assert!(ninja_command
-            .get_envs()
-            .any(|(name, value)| { name == "VS_TEST_ENV" && value == Some(OsStr::new("ready")) }));
+        assert!(
+            ninja_command.get_envs().any(|(name, value)| {
+                name == "VS_TEST_ENV" && value == Some(OsStr::new("ready"))
+            })
+        );
 
         let mut visual_studio_command = Command::new("cmake");
         vs_dev_env
@@ -371,9 +373,11 @@ mod tests {
         assert_eq!(resolve_count.get(), 1);
 
         let failing_env = VsDevEnv::new();
-        assert!(failing_env
-            .resolved_env_with(|| err_loc!("expected resolver failure"))
-            .is_err());
+        assert!(
+            failing_env
+                .resolved_env_with(|| err_loc!("expected resolver failure"))
+                .is_err()
+        );
         let recovered_env = failing_env
             .resolved_env_with(|| Ok(environment(&[("RECOVERED", "1")])))
             .unwrap();

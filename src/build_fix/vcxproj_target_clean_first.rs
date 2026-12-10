@@ -1,7 +1,7 @@
-use crate::build_fix::error_patterns::{lnk_obj_vcxproj_regex, CAP_OBJ, CAP_VCXPROJ};
-use crate::build_fix::{CommandErrorFixer, FixActionResult, FixContext};
 use crate::SharedError;
-use diag_trace::{self as diag, anyhow_loc, err_loc, LocContextExt};
+use crate::build_fix::error_patterns::{CAP_OBJ, CAP_VCXPROJ, lnk_obj_vcxproj_regex};
+use crate::build_fix::{CommandErrorFixer, FixActionResult, FixContext};
+use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

@@ -1,6 +1,6 @@
 use crate::cmake_build_install;
 use crate::sln_merge_kit;
-use diag_trace::{anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use log::{debug, warn};
 use std::fs;
 use std::path::{Path, PathBuf};

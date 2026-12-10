@@ -1,8 +1,8 @@
 use crate::cli::{EachCommand, RunArgs};
 use crate::{build_and_print_topology, prepare_runtime_ctx};
 use diag_trace::command_execution::get_cmd_str;
-use diag_trace::{anyhow_loc, err_loc, LocContextExt};
-use dialoguer::{theme::ColorfulTheme, Confirm};
+use diag_trace::{LocContextExt, anyhow_loc, err_loc};
+use dialoguer::{Confirm, theme::ColorfulTheme};
 use log::{info, warn};
 use path_absolutize::Absolutize;
 use std::collections::{HashMap, HashSet};
@@ -305,7 +305,7 @@ fn run_custom_command_in_repo(
 
 #[cfg(test)]
 mod tests {
-    use super::{run_or_prompt_continue_with_confirm, EachRepoExecutionError};
+    use super::{EachRepoExecutionError, run_or_prompt_continue_with_confirm};
     use anyhow::bail;
 
     #[test]

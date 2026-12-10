@@ -14,7 +14,12 @@ pub struct Cli {
     pub args: RunArgs,
 
     /// 生成 shell 补全脚本到 stdout（供 powershell-completion/rust-completions.ps1 调用）
-    #[arg(long = "generate-completions", value_name = "SHELL", value_enum, hide = true)]
+    #[arg(
+        long = "generate-completions",
+        value_name = "SHELL",
+        value_enum,
+        hide = true
+    )]
     pub generate_completions: Option<clap_complete::Shell>,
 
     #[command(subcommand)]

@@ -1,7 +1,7 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::stable_packages::{self, PackageBinding};
 use crate::task::{CoreTask, TaskMeta};
-use diag_trace::{self as diag, err_loc, loc_context, LocContextExt};
+use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
 use path_absolutize::Absolutize;
 use serde_json::Value;
@@ -679,10 +679,12 @@ mod tests {
         prepare_base_preset_candidates(&mut presets, &user_presets).unwrap();
 
         assert_eq!(presets.configure_presets[0].borrow().name, "user-candidate");
-        assert!(presets
-            .configure_presets
-            .iter()
-            .all(|preset| preset.borrow().name != DEV_PRESET_NAME));
+        assert!(
+            presets
+                .configure_presets
+                .iter()
+                .all(|preset| preset.borrow().name != DEV_PRESET_NAME)
+        );
 
         let user_candidate = presets.configure_presets[0].borrow();
         assert_eq!(
@@ -784,11 +786,13 @@ mod tests {
         assert_eq!(result.install_dir, "${sourceDir}/install");
         let dev_preset = user_presets.configure_presets[dev_idx].borrow();
         assert!(dev_preset.binary_dir.is_none());
-        assert!(!dev_preset
-            .cache_variables
-            .as_ref()
-            .unwrap()
-            .contains_key("CMAKE_INSTALL_PREFIX"));
+        assert!(
+            !dev_preset
+                .cache_variables
+                .as_ref()
+                .unwrap()
+                .contains_key("CMAKE_INSTALL_PREFIX")
+        );
     }
 
     #[test]
@@ -838,12 +842,14 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!user_presets.configure_presets[dev_idx]
-            .borrow()
-            .cache_variables
-            .as_ref()
-            .unwrap()
-            .contains_key("CMAKE_EXPORT_COMPILE_COMMANDS"));
+        assert!(
+            !user_presets.configure_presets[dev_idx]
+                .borrow()
+                .cache_variables
+                .as_ref()
+                .unwrap()
+                .contains_key("CMAKE_EXPORT_COMPILE_COMMANDS")
+        );
     }
 
     #[test]

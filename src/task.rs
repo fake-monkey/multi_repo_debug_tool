@@ -1,6 +1,6 @@
 use anyhow::Result;
 use diag_trace::LocContextExt;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 /// 任务的稳定标识，用于持久化索引（完成态、指纹等）。
 pub trait TaskMeta {

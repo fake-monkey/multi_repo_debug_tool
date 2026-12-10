@@ -2,11 +2,11 @@ mod task_containers;
 
 use crate::cli::RunArgs;
 use crate::cmake_configure::CMakeConfigureOutput;
-use crate::stable_packages::PackageRoot;
 use crate::compile_commands::CompileCommandsConfig;
 use crate::conanfile::{DependencyQueryInput, DependencyTopologicalInfo};
 use crate::repo::{self};
 use crate::repo_config::RepoConfig;
+use crate::stable_packages::PackageRoot;
 use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use log::{debug, info, warn};
 use path_absolutize::Absolutize;
@@ -186,13 +186,21 @@ fn load_interrupt_cache(cache_file_path: &Path) -> InterruptCache {
             return InterruptCache::default();
         }
         Err(error) => {
-            warn!("Ignoring unreadable interrupt cache '{}': {}", cache_file_path.display(), error);
+            warn!(
+                "Ignoring unreadable interrupt cache '{}': {}",
+                cache_file_path.display(),
+                error
+            );
             return InterruptCache::default();
         }
     };
 
     serde_json::from_str(&content).unwrap_or_else(|error| {
-        warn!("Ignoring invalid interrupt cache '{}': {}", cache_file_path.display(), error);
+        warn!(
+            "Ignoring invalid interrupt cache '{}': {}",
+            cache_file_path.display(),
+            error
+        );
         InterruptCache::default()
     })
 }
@@ -499,7 +507,9 @@ impl FileConfig {
         if !resume || self.interrupt_cache.completed_build_config != self.config {
             self.clear_progress_data();
         }
-        self.interrupt_cache.completed_build_config.clone_from(&self.config);
+        self.interrupt_cache
+            .completed_build_config
+            .clone_from(&self.config);
     }
 }
 
@@ -556,17 +566,29 @@ mod tests {
 
     #[test]
     fn missing_or_invalid_interrupt_cache_starts_empty() {
-        let path = std::env::temp_dir().join(format!("repo_debug_cache_{}.json", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("repo_debug_cache_{}.json", uuid::Uuid::new_v4()));
         assert!(load_interrupt_cache(&path).interrupt_repo_cache.is_empty());
 
         let mut cache = InterruptCache::default();
-        cache.interrupt_repo_cache.insert("repo".into(), RefCell::new(InterruptRepoCache::default()));
-        cache.completed_tasks.insert("build_install".into(), HashSet::from(["repo".into()]));
+        cache
+            .interrupt_repo_cache
+            .insert("repo".into(), RefCell::new(InterruptRepoCache::default()));
+        cache
+            .completed_tasks
+            .insert("build_install".into(), HashSet::from(["repo".into()]));
         let mut json = serde_json::to_value(cache).unwrap();
         fs::write(&path, json.to_string()).unwrap();
-        assert!(load_interrupt_cache(&path).completed_tasks.contains_key("build_install"));
+        assert!(
+            load_interrupt_cache(&path)
+                .completed_tasks
+                .contains_key("build_install")
+        );
 
-        json["interrupt_repo_cache"]["repo"].as_object_mut().unwrap().remove("cmake_packages");
+        json["interrupt_repo_cache"]["repo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cmake_packages");
         for content in [json.to_string(), "{".to_owned()] {
             fs::write(&path, content).unwrap();
             let cache = load_interrupt_cache(&path);

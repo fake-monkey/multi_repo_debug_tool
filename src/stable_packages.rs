@@ -1,4 +1,4 @@
-use diag_trace::{err_loc, LocContextExt};
+use diag_trace::{LocContextExt, err_loc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};

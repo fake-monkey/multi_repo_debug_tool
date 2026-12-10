@@ -1,4 +1,4 @@
-use diag_trace::{anyhow_loc, LocContextExt};
+use diag_trace::{LocContextExt, anyhow_loc};
 use regex::Regex;
 use std::sync::OnceLock;
 

@@ -1,5 +1,5 @@
 use crate::{conanfile, repo_config::RepoConfig};
-use diag_trace::{self as diag, anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{self as diag, LocContextExt, anyhow_loc, err_loc};
 use log::{debug, info};
 use std::{
     fs,
@@ -178,9 +178,10 @@ mod tests {
         };
 
         let err = ensure_repo_preset(&mut repo_cfg, &base_dir).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("Repository path is empty and auto_clone is disabled"));
+        assert!(
+            err.to_string()
+                .contains("Repository path is empty and auto_clone is disabled")
+        );
 
         fs::remove_dir_all(base_dir).unwrap();
     }
@@ -197,9 +198,10 @@ mod tests {
         };
 
         let err = ensure_repo_preset(&mut repo_cfg, &base_dir).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("Repository path does not exist and auto_clone is disabled"));
+        assert!(
+            err.to_string()
+                .contains("Repository path does not exist and auto_clone is disabled")
+        );
 
         fs::remove_dir_all(base_dir).unwrap();
     }

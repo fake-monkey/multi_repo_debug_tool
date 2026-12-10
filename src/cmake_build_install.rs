@@ -239,7 +239,10 @@ fn clean_ignored_install_files(
         if !entry.file_type().is_file() {
             continue;
         }
-        let is_header = entry.path().extension().and_then(|extension| extension.to_str())
+        let is_header = entry
+            .path()
+            .extension()
+            .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.to_ascii_lowercase().starts_with('h'));
         if is_header {
             headers.push(entry.path().strip_prefix(&repo_dir)?.to_path_buf());
@@ -251,8 +254,10 @@ fn clean_ignored_install_files(
     // Literal pathspecs keep special characters in file names from expanding
     // the cleanup scope. -X preserves tracked and non-ignored headers.
     let mut command = std::process::Command::new("git");
-    command.args(["--literal-pathspecs", "clean", "-fX", "--"])
-        .args(&headers).current_dir(repo_path);
+    command
+        .args(["--literal-pathspecs", "clean", "-fX", "--"])
+        .args(&headers)
+        .current_dir(repo_path);
     diag::command_execution::execute_and_print_output_if_debug(&mut command)?;
     Ok(())
 }
@@ -275,7 +280,11 @@ fn build_and_install(
         &repo_config.cmake_generator,
         vs_dev_env,
     )?;
-    debug!("Build for '{}' took {:?}", repo_path.display(), build_started.elapsed());
+    debug!(
+        "Build for '{}' took {:?}",
+        repo_path.display(),
+        build_started.elapsed()
+    );
 
     if repo_config.need_install {
         let cpp_build_config = &repo_config.build_config;
@@ -307,8 +316,12 @@ fn build_and_install(
         // }
         cmake_install(&cpp_build_config, &repo_path, &rel_binary_prefix)?;
         supplement_other_cmake_config(&repo_config.cmake_binary_dir, &repo_config.build_config)?;
-        write_manifest(&repo_config.install_prefix)
-            .with_loc_context(|| format!("Failed to generate manifest for '{}'", repo_config.install_prefix.display()))?;
+        write_manifest(&repo_config.install_prefix).with_loc_context(|| {
+            format!(
+                "Failed to generate manifest for '{}'",
+                repo_config.install_prefix.display()
+            )
+        })?;
         let exports = discover_exports(&repo_config.install_prefix)?;
         Ok(Some(BuildInstallOutput {
             install_prefix: repo_config.install_prefix.clone(),
@@ -368,7 +381,6 @@ pub struct BuildInstallTask {
 }
 
 impl BuildInstallTask {
-
     pub fn new(vs_dev_env: Rc<crate::vs_dev_env::VsDevEnv>) -> Self {
         Self {
             ms_build_path: get_ms_build_path()
@@ -414,7 +426,11 @@ mod tests {
             assert!(output.status.success(), "{:?}", output);
         };
         git(&["init", "--quiet"]);
-        fs::write(repo.join(".gitignore"), "*.h\n*.hpp\n*.hxx\n*.cmake\n*.lib\n").unwrap();
+        fs::write(
+            repo.join(".gitignore"),
+            "*.h\n*.hpp\n*.hxx\n*.cmake\n*.lib\n",
+        )
+        .unwrap();
         fs::write(prefix.join("tracked.h"), "").unwrap();
         git(&[
             "update-index",
@@ -425,10 +441,18 @@ mod tests {
         fs::write(prefix.join("remove.h"), "").unwrap();
         fs::write(prefix.join("keep.txt"), "").unwrap();
         fs::create_dir_all(prefix.join("include/nested")).unwrap();
-        for file in ["include/nested/remove.hpp", "remove.hxx", "CodecConfig.cmake", "codec.lib"] {
+        for file in [
+            "include/nested/remove.hpp",
+            "remove.hxx",
+            "CodecConfig.cmake",
+            "codec.lib",
+        ] {
             fs::write(prefix.join(file), "").unwrap();
         }
-        let config_modified = fs::metadata(prefix.join("CodecConfig.cmake")).unwrap().modified().unwrap();
+        let config_modified = fs::metadata(prefix.join("CodecConfig.cmake"))
+            .unwrap()
+            .modified()
+            .unwrap();
         fs::write(repo.join("outside.h"), "").unwrap();
 
         assert!(clean_ignored_install_files(&repo, &repo, &binary).is_err());
@@ -440,14 +464,21 @@ mod tests {
         assert!(!prefix.join("include/nested/remove.hpp").exists());
         assert!(!prefix.join("remove.hxx").exists());
         assert!(prefix.join("codec.lib").exists());
-        assert_eq!(fs::metadata(prefix.join("CodecConfig.cmake")).unwrap().modified().unwrap(), config_modified);
+        assert_eq!(
+            fs::metadata(prefix.join("CodecConfig.cmake"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            config_modified
+        );
         assert!(repo.join("outside.h").exists());
         fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
     fn install_output_discovery_lists_only_package_entry_points() {
-        let prefix = std::env::temp_dir().join(format!("repo_debug_packages_{}", uuid::Uuid::new_v4()));
+        let prefix =
+            std::env::temp_dir().join(format!("repo_debug_packages_{}", uuid::Uuid::new_v4()));
         let package_dir = prefix.join("lib/cmake");
         fs::create_dir_all(&package_dir).unwrap();
         write_manifest(&prefix).unwrap();
@@ -465,7 +496,10 @@ mod tests {
         fs::write(package_dir.join("UnlistedConfig.cmake"), "").unwrap();
         let packages = discover_exports(&prefix).unwrap();
         assert_eq!(
-            packages.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
+            packages
+                .iter()
+                .map(|package| package.name.as_str())
+                .collect::<Vec<_>>(),
             ["Codec", "widgets"]
         );
         assert!(packages.iter().all(|package| prefix.join(&package.config).parent() == Some(package_dir.as_path())));

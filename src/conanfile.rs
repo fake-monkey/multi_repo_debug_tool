@@ -1,4 +1,4 @@
-use diag_trace::{anyhow_loc, err_loc, LocContextExt};
+use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use petgraph::graph::DiGraph;
 use regex::Regex;
 use std::{collections::HashMap, fs, path::Path};

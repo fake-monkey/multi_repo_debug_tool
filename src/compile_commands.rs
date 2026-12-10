@@ -1,7 +1,7 @@
-use crate::sln_merge_kit;
-use crate::task::{IncrementalTask, TaskMeta};
 use crate::HashType;
 use crate::SharedError;
+use crate::sln_merge_kit;
+use crate::task::{IncrementalTask, TaskMeta};
 use diag_trace::LocContextExt;
 use log::debug;
 use path_absolutize::Absolutize;
