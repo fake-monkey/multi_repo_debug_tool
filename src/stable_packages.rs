@@ -154,6 +154,7 @@ fn read_manifest(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, String>> {
 
 #[cfg(windows)]
 fn update_changed_files(
+    previous_target: &Path,
     target: &Path,
     old: &BTreeMap<PathBuf, String>,
     new: &BTreeMap<PathBuf, String>,
@@ -163,20 +164,48 @@ fn update_changed_files(
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     let now = SystemTime::now();
     let physical_target = fs::canonicalize(target)?;
+    // 本地更新 Conan 缓存与构建通常串行。频繁切换本地包和缓存包时，
+    // 刷新所有差异会造成额外重编，因此只补偿同路径文件内容变化但
+    // 修改时间没有前进的情况。新增和删除交给构建系统处理。
     for (relative, digest) in new {
-        if old.get(relative) == Some(digest) {
+        let Some(previous_digest) = old.get(relative) else {
+            continue;
+        };
+        if previous_digest == digest {
+            continue;
+        }
+        let previous_file = previous_target.join(relative);
+        let previous_metadata = match fs::metadata(&previous_file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !previous_metadata.is_file() {
             continue;
         }
         let file = target.join(relative);
-        if !fs::canonicalize(&file)?.starts_with(&physical_target) {
+        let physical_file = match fs::canonicalize(&file) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !physical_file.starts_with(&physical_target) {
             return err_loc!(
                 "Manifest file '{}' points outside the package",
                 file.display()
             );
         }
+        let metadata = match fs::metadata(&physical_file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() || metadata.modified()? > previous_metadata.modified()? {
+            continue;
+        }
         fs::OpenOptions::new()
             .access_mode(FILE_WRITE_ATTRIBUTES)
-            .open(&file)
+            .open(&physical_file)
             .and_then(|handle| handle.set_modified(now))
             .with_loc_context(|| {
                 format!(
@@ -316,9 +345,9 @@ fn deploy_junction(link: &Path, target: &Path) -> anyhow::Result<()> {
     }
 
     let new = read_manifest(target)?;
-    if let Some(old) = &previous {
-        match read_manifest(old) {
-            Ok(old) => update_changed_files(target, &old, &new)?,
+    if let Some(previous_target) = &previous {
+        match read_manifest(previous_target) {
+            Ok(old) => update_changed_files(previous_target, target, &old, &new)?,
             Err(error) => log::info!("Replacing junction without the old manifest: {error:#}"),
         }
     }
@@ -394,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn junction_switch_only_touches_new_and_changed_files() -> anyhow::Result<()> {
+    fn junction_switch_touches_changed_files_with_older_or_equal_mtime() -> anyhow::Result<()> {
         let directory = std::env::temp_dir().join(format!("repo-debug-{}", Uuid::new_v4()));
         let old = directory.join("old");
         let new = directory.join("new");
@@ -402,13 +431,28 @@ mod tests {
         fs::create_dir_all(&old)?;
         fs::create_dir_all(&new)?;
         fs::write(old.join("removed.h"), "old")?;
-        fs::write(old.join("changed.h"), "old")?;
-        fs::write(new.join("changed.h"), "new")?;
         fs::write(new.join("added.h"), "new")?;
         fs::write(old.join("same.h"), "same")?;
         fs::write(new.join("same.h"), "same")?;
         let older = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-        for name in ["changed.h", "added.h", "same.h"] {
+        let later = older + std::time::Duration::from_secs(10);
+        for (name, previous_time, new_time) in [
+            ("changed.h", later, older),
+            ("equal-time.h", older, older),
+            ("later-time.h", older, later),
+        ] {
+            fs::write(old.join(name), "old")?;
+            fs::write(new.join(name), "new")?;
+            File::options()
+                .write(true)
+                .open(old.join(name))?
+                .set_modified(previous_time)?;
+            File::options()
+                .write(true)
+                .open(new.join(name))?
+                .set_modified(new_time)?;
+        }
+        for name in ["added.h", "same.h"] {
             File::options()
                 .write(true)
                 .open(new.join(name))?
@@ -417,6 +461,7 @@ mod tests {
         write_manifest(&old)?;
         write_manifest(&new)?;
         deploy_junction(&link, &old)?;
+        assert_eq!(fs::metadata(link.join("changed.h"))?.modified()?, later);
 
         fs::write(new.join(MANIFEST), "malformed")?;
         assert!(deploy_junction(&link, &new).is_err());
@@ -427,8 +472,10 @@ mod tests {
         assert_eq!(fs::read_to_string(link.join("changed.h"))?, "new");
         assert!(!link.join("removed.h").exists());
         let changed = fs::metadata(link.join("changed.h"))?.modified()?;
-        assert!(changed > older);
-        assert!(fs::metadata(link.join("added.h"))?.modified()? > older);
+        assert!(changed > later);
+        assert!(fs::metadata(link.join("equal-time.h"))?.modified()? > older);
+        assert_eq!(fs::metadata(link.join("later-time.h"))?.modified()?, later);
+        assert_eq!(fs::metadata(link.join("added.h"))?.modified()?, older);
         assert_eq!(fs::metadata(link.join("same.h"))?.modified()?, older);
         deploy_junction(&link, &new)?;
         assert_eq!(fs::metadata(link.join("changed.h"))?.modified()?, changed);
