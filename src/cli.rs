@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[command(
     about = "Multi-repository debug tool for managing complex builds",
     long_about = None,
-    after_help = "README: https://raw.githubusercontent.com/fake-monkey/multi_repo_debug_tool/HEAD/README.md\nAuthor: liuxin"
+    after_help = "For more details, see: https://raw.githubusercontent.com/fake-monkey/multi_repo_debug_tool/HEAD/README.md\nAuthor: liuxin"
 )]
 pub struct Cli {
     #[command(flatten)]
