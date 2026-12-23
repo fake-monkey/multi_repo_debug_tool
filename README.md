@@ -86,9 +86,9 @@ repo_debug -c .\multi_repo_debug_param.json --cmake-fresh --conan-update
 
 ## 3. 常见使用场景
 
-### 3.1 日常调试前编译（无需 Conan/CMake 刷新）
+### 3.1 日常调试前编译
 
-从使用目录链接的旧版本升级后，或禁用本地依赖、切回 Conan 包后，请先对受影响的消费方仓库执行一次 `--cmake-fresh`，清除 CMake 缓存中旧的包路径。例如，刷新所有仓库可运行 `repo_debug -c .\multi_repo_debug_param.json --cmake-fresh`。
+日常编译直接运行以下命令。预设或配置参数变化、构建缓存缺失时，工具会自动重新配置。首次运行、历史指纹失效、本地注入包名集合变化、切换生成器或工具注入的 Conan toolchain 内容变化时，工具会自动执行 `cmake --fresh`。
 
 ```bash
 repo_debug -c .\multi_repo_debug_param.json
@@ -216,8 +216,8 @@ repo_debug [OPTIONS]
 - `--check`: 只打印参与仓库分支信息后退出
 - `--conan`: 强制执行 Conan install
 - `--conan-update`: Conan install 且强制带 `--update`
-- `--cmake [PATH ...]`: 对全部或指定仓库执行 CMake configure
-- `--cmake-fresh [PATH ...]`: 对全部或指定仓库执行 CMake configure --fresh
+- `--cmake [PATH ...]`: 强制对全部或指定仓库执行 CMake configure
+- `--cmake-fresh [PATH ...]`: 强制对全部或指定仓库执行 CMake configure --fresh
 - `--continue`: 从上次中断进度继续
 - `--verbose`: 打开 debug 日志
 

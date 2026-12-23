@@ -1,5 +1,6 @@
-use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
+use crate::HashType;
 use crate::cmake_packages::PackageBinding;
+use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::task::{IncrementalTask, TaskMeta};
 use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
@@ -7,7 +8,9 @@ use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::{
     collections::BTreeMap,
@@ -41,6 +44,7 @@ fn parse_cmake_project_name_from_cache(build_dir: &Path) -> anyhow::Result<Strin
 }
 
 struct DevPresetUpdateResult {
+    preset_hash: HashType,
     binary_dir: PathBuf,
     install_dir: PathBuf,
     dev_preset_name: String,
@@ -48,6 +52,7 @@ struct DevPresetUpdateResult {
 }
 
 struct DevPresetBaseUpdateResult {
+    preset_hash: HashType,
     /// 匹配的 CMake preset 中的 `binaryDir` 原始字符串，缺省时取默认值。
     /// 由 `prepare_dev_preset` 展开宏并转换为相对仓库根目录的路径。
     binary_dir: String,
@@ -182,6 +187,7 @@ fn prepare_dev_preset(
     );
 
     let DevPresetBaseUpdateResult {
+        preset_hash,
         binary_dir: raw_binary_dir,
         install_dir: raw_install_dir,
         cmake_generator,
@@ -223,6 +229,7 @@ fn prepare_dev_preset(
     }
 
     Ok(DevPresetUpdateResult {
+        preset_hash,
         binary_dir,
         install_dir,
         dev_preset_name,
@@ -378,6 +385,7 @@ fn update_dev_preset_from_base(
     }
 
     Ok(DevPresetBaseUpdateResult {
+        preset_hash: hash_value(&(&*base_preset, &*dev_preset)),
         binary_dir: binary_dir.to_string(),
         install_dir: install_dir.to_string(),
         cmake_generator,
@@ -448,8 +456,9 @@ fn find_based_preset(
 fn cmake_configure(
     repo_config: &CMakeConfigureInfo,
     packages: &[PackageBinding],
+    previous: &anyhow::Result<CMakeConfigureFingerprint>,
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
-) -> anyhow::Result<CMakeConfigureOutput> {
+) -> anyhow::Result<(CMakeConfigureOutput, CMakeConfigureFingerprint)> {
     let repo_path = &repo_config.repo_path;
     let cpp_build_config = repo_config.build_config.as_str();
     let dependencies = packages
@@ -470,13 +479,34 @@ fn cmake_configure(
     )?;
 
     let dev_preset_name = &update_result.dev_preset_name;
-    if repo_config.need_cmake || repo_config.need_cmake_fresh {
+    let cmake_binary_dir = repo_path
+        .join(&update_result.binary_dir)
+        .absolutize()
+        .map(|path| path.to_path_buf())
+        .with_loc_context(|| {
+            format!(
+                "Failed to absolutize CMake binary directory '{}' for repo '{}'",
+                update_result.binary_dir.display(),
+                repo_path.display()
+            )
+        })?;
+    let fingerprint = CMakeConfigureFingerprint::new(&update_result, &dependencies, repo_config)?;
+    let mode = fingerprint.mode(
+        previous.as_ref().ok(),
+        repo_config,
+        cmake_binary_dir.join("CMakeCache.txt").is_file(),
+    );
+    debug!(
+        "CMake configuration for '{}': {mode:?}",
+        repo_path.display()
+    );
+    if mode != ConfigureMode::Skip {
         let mut configure_cmd = std::process::Command::new("cmake");
         configure_cmd
             .arg(format!("--preset={}", dev_preset_name))
             .arg("-Wno-dev")
             .current_dir(&repo_path);
-        if repo_config.need_cmake_fresh {
+        if mode == ConfigureMode::Fresh {
             configure_cmd.arg("--fresh");
         }
         let extra_args = &repo_config.extra_options;
@@ -495,24 +525,8 @@ fn cmake_configure(
             "CMake configure completed successfully for repo '{}'",
             repo_path.display()
         );
-    } else {
-        debug!(
-            "CMake configure was not requested for repo '{}'",
-            repo_path.display()
-        );
     }
 
-    let cmake_binary_dir = repo_path
-        .join(&update_result.binary_dir)
-        .absolutize()
-        .map(|path| path.to_path_buf())
-        .with_loc_context(|| {
-            format!(
-                "Failed to absolutize CMake binary directory '{}' for repo '{}'",
-                update_result.binary_dir.display(),
-                repo_path.display()
-            )
-        })?;
     let install_prefix = repo_path
         .join(&update_result.install_dir)
         .absolutize()
@@ -531,12 +545,13 @@ fn cmake_configure(
         );
     }
     let project_name = parse_cmake_project_name_from_cache(&cmake_binary_dir)?;
-    Ok(CMakeConfigureOutput {
+    let output = CMakeConfigureOutput {
         cmake_project_name: project_name,
         install_prefix,
         cmake_binary_dir,
         cmake_generator: update_result.cmake_generator,
-    })
+    };
+    Ok((output, fingerprint))
 }
 
 pub struct CMakeConfigureInfo {
@@ -584,12 +599,76 @@ impl TaskMeta for CMakeConfigureTask {
     }
 }
 
-/// 预留的配置任务指纹：当前只记录、不参与跳过判定，是否配置仍由 `--cmake` / `--cmake-fresh` 决定。
-///
-/// 后续需要自动判定时，把「决定是否需要重新配置」的已解析输入加进这里，再在 `execute`
-/// 中比对 `last_fingerprint`。注意不要据此提前改写 `cmake_configure` 的执行条件。
+fn hash_value(value: &impl Hash) -> HashType {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigureMode {
+    Skip,
+    Configure,
+    Fresh,
+}
+
 #[derive(Serialize, Deserialize)]
-pub struct CMakeConfigureFingerprint {}
+pub struct CMakeConfigureFingerprint {
+    executing_cmake_hash: HashType,
+    executing_fresh_hash: HashType,
+    conan_toolchain_hash: HashType,
+}
+
+impl CMakeConfigureFingerprint {
+    fn new(
+        preset: &DevPresetUpdateResult,
+        dependencies: &[CMakePackageConfig],
+        config: &CMakeConfigureInfo,
+    ) -> anyhow::Result<Self> {
+        // 包目录已体现在预设里。只有包名集合参与 Fresh 判断，遍历顺序不应触发刷新。
+        let names: BTreeSet<_> = dependencies.iter().map(|package| &package.name).collect();
+        // 项目自行生成的 toolchain 在配置前可能不存在，只跟踪工具实际注入的文件。
+        let toolchain = config
+            .conan_toolchain_path
+            .as_ref()
+            .map(|path| {
+                fs::read(path).with_loc_context(|| {
+                    format!("Failed to read Conan toolchain '{}'", path.display())
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            executing_cmake_hash: hash_value(&(preset.preset_hash, &config.extra_options)),
+            executing_fresh_hash: hash_value(&(names, &preset.cmake_generator)),
+            conan_toolchain_hash: hash_value(&toolchain),
+        })
+    }
+
+    fn mode(
+        &self,
+        previous: Option<&Self>,
+        config: &CMakeConfigureInfo,
+        cache_exists: bool,
+    ) -> ConfigureMode {
+        // 丢失指纹时无法判断缓存中是否残留旧的包路径。显式 --cmake 也不能降低刷新级别。
+        let Some(old) = previous else {
+            return ConfigureMode::Fresh;
+        };
+        if config.need_cmake_fresh
+            || self.executing_fresh_hash != old.executing_fresh_hash
+            || self.conan_toolchain_hash != old.conan_toolchain_hash
+        {
+            ConfigureMode::Fresh
+        } else if config.need_cmake
+            || !cache_exists
+            || self.executing_cmake_hash != old.executing_cmake_hash
+        {
+            ConfigureMode::Configure
+        } else {
+            ConfigureMode::Skip
+        }
+    }
+}
 
 impl IncrementalTask for CMakeConfigureTask {
     type Input<'a> = CMakeConfigureInput;
@@ -599,10 +678,14 @@ impl IncrementalTask for CMakeConfigureTask {
     fn execute(
         &self,
         input: Self::Input<'_>,
-        _last_fingerprint: &anyhow::Result<Self::Fingerprint>,
+        last_fingerprint: &anyhow::Result<Self::Fingerprint>,
     ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
-        let output = cmake_configure(&input.repo_config, &input.dependencies, &self.vs_dev_env)?;
-        Ok((output, CMakeConfigureFingerprint {}))
+        cmake_configure(
+            &input.repo_config,
+            &input.dependencies,
+            last_fingerprint,
+            &self.vs_dev_env,
+        )
     }
 }
 
@@ -646,6 +729,131 @@ mod tests {
         repo_dir
     }
 
+    fn test_config(repo: &Path) -> CMakeConfigureInfo {
+        CMakeConfigureInfo {
+            repo_path: repo.into(),
+            build_config: "Debug".into(),
+            need_cmake: false,
+            need_cmake_fresh: false,
+            conan_toolchain_path: None,
+            extra_options: Vec::new(),
+            cmake_generator_keyword: "Visual Studio".into(),
+        }
+    }
+
+    #[test]
+    fn configuration_tracks_preset_options_packages_and_toolchain() -> anyhow::Result<()> {
+        use ConfigureMode::*;
+        let repo = create_test_preset_repo("build", "install");
+        let mut config = test_config(&repo);
+        let make = |config: &CMakeConfigureInfo, packages: &[CMakePackageConfig]| {
+            let preset = prepare_dev_preset(
+                &repo,
+                "Debug",
+                "Visual Studio",
+                config.conan_toolchain_path.as_deref(),
+                packages,
+            )?;
+            CMakeConfigureFingerprint::new(&preset, packages, config)
+        };
+        let package = |name: &str, dir: &str| CMakePackageConfig {
+            name: name.into(),
+            directory: repo.join(dir),
+        };
+        let packages = [package("A", "a"), package("B", "b")];
+        let first = make(&config, &packages)?;
+        assert!(serde_json::from_str::<CMakeConfigureFingerprint>("{}").is_err());
+        assert_eq!(first.mode(None, &config, true), Fresh);
+        let previous = Some(&first);
+        let reversed = make(&config, &[package("B", "b"), package("A", "a")])?;
+        assert_eq!(reversed.mode(previous, &config, true), Skip);
+        assert_eq!(reversed.mode(previous, &config, false), Configure);
+        let moved = make(&config, &[package("A", "other"), package("B", "b")])?;
+        assert_eq!(moved.mode(previous, &config, true), Configure);
+        let fewer = make(&config, &packages[..1])?;
+        assert_eq!(fewer.mode(previous, &config, true), Fresh);
+        assert_eq!(first.mode(Some(&fewer), &config, true), Fresh);
+        config.need_cmake = true;
+        assert_eq!(first.mode(previous, &config, true), Configure);
+        assert_eq!(fewer.mode(previous, &config, true), Fresh);
+        config.need_cmake = false;
+        config.need_cmake_fresh = true;
+        assert_eq!(first.mode(previous, &config, true), Fresh);
+        config.need_cmake_fresh = false;
+        config.extra_options.push("-DFOO=1".into());
+        assert_eq!(
+            make(&config, &packages)?.mode(previous, &config, true),
+            Configure
+        );
+        config.extra_options.clear();
+        let path = repo.join("CMakePresets.json");
+        let base = fs::read_to_string(&path)?;
+        fs::write(&path, base.replace("Debug;Release", "Debug;Release;Other"))?;
+        assert_eq!(
+            make(&config, &packages)?.mode(previous, &config, true),
+            Configure
+        );
+        fs::write(&path, base.replace("17 2022", "16 2019"))?;
+        assert_eq!(
+            make(&config, &packages)?.mode(previous, &config, true),
+            Fresh
+        );
+        let toolchain = repo.join("toolchain.cmake");
+        config.conan_toolchain_path = Some(toolchain.clone());
+        fs::write(&toolchain, "set(X 1)")?;
+        let before = make(&config, &packages)?;
+        fs::write(&toolchain, "set(X 2)")?;
+        assert_eq!(
+            make(&config, &packages)?.mode(Some(&before), &config, true),
+            Fresh
+        );
+        fs::remove_dir_all(repo)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CMake and the Visual Studio 17 2022 generator"]
+    fn real_cmake_reuses_and_refreshes_the_build_tree() -> anyhow::Result<()> {
+        let repo = create_test_preset_repo("build", "install");
+        let config = test_config(&repo);
+        fs::write(
+            repo.join("CMakeLists.txt"),
+            r#"cmake_minimum_required(VERSION 3.24)
+project(Probe NONE)
+file(APPEND "${CMAKE_SOURCE_DIR}/runs" "x")
+if(DEFINED Probe_DIR)
+    find_package(Probe CONFIG REQUIRED)
+endif()
+"#,
+        )?;
+        fs::write(repo.join("ProbeConfig.cmake"), "")?;
+        let packages = [PackageBinding {
+            root: repo.clone(),
+            export: crate::cmake_packages::PackageExport {
+                name: "Probe".into(),
+                config: "ProbeConfig.cmake".into(),
+            },
+        }];
+        let env = crate::vs_dev_env::VsDevEnv::new();
+        let run = |deps: &[PackageBinding], last| {
+            cmake_configure(&config, deps, &last, &env).map(|(_, fp)| fp)
+        };
+        let fp = run(&[], Err(anyhow::anyhow!("no history")))?;
+        let fp = run(&[], Ok(fp))?;
+        assert_eq!(fs::read_to_string(repo.join("runs"))?, "x");
+        let cache = repo.join("build/CMakeCache.txt");
+        fs::remove_file(&cache)?;
+        let fp = run(&[], Ok(fp))?;
+        assert_eq!(fs::read_to_string(repo.join("runs"))?, "xx");
+        let fp = run(&packages, Ok(fp))?;
+        assert!(fs::read_to_string(&cache)?.contains("Probe_DIR:"));
+        run(&[], Ok(fp))?;
+        assert!(!fs::read_to_string(&cache)?.contains("Probe_DIR:"));
+        assert_eq!(fs::read_to_string(repo.join("runs"))?, "xxxx");
+        fs::remove_dir_all(repo)?;
+        Ok(())
+    }
+
     #[test]
     fn exported_packages_drive_preset_bindings() {
         let repo = create_test_preset_repo("build", "install");
@@ -678,7 +886,9 @@ mod tests {
 
         prepare(&[]).unwrap();
         let (_, cleared) = cmake_presets::parse_cmake_presets(&repo).unwrap();
-        let preset = cleared.configure_presets.iter()
+        let preset = cleared
+            .configure_presets
+            .iter()
             .find(|preset| preset.borrow().name == DEV_PRESET_NAME)
             .unwrap()
             .borrow();
