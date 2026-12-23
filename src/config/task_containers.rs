@@ -30,7 +30,7 @@ impl FileConfig {
         } else {
             let path = cache_borrow.get_abs_path(&cache_borrow.conan_toolchain_path);
             if !path.is_file() {
-                return err_loc!("No generated Conan toolchain for '{}'", name);
+                return err_loc!("No generated Conan toolchain for '{}'. Run repo_debug with --conan", name);
             }
             Some(path)
         };
@@ -44,6 +44,7 @@ impl FileConfig {
             need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
             need_cmake_fresh,
             conan_toolchain_path,
+            conan_toolchain_hash: cache_borrow.conan_toolchain_hash,
             extra_options: extra_cmake_configure_options,
             cmake_generator_keyword: repo_config.cmake_generator_keyword.clone(),
         })
@@ -124,15 +125,11 @@ impl DataContainer<ConanInstallTask> for FileConfig {
                     .all(|export| package.root.join(&export.config).is_file())
             })
         });
-        // 只在本工具负责注入 toolchain 时，才需要保证上次记录的文件仍然存在；
-        // 托管给项目时该文件不由本工具维护，无从校验，也就不作为重装依据。
-        let toolchain_missing = !repo_config.conan_toolchain_managed_by_cmake
-            && !cache.get_abs_path(&cache.conan_toolchain_path).is_file();
         Ok(ConanInstallInput {
             repo_dir: cache.repo_dir.clone(),
             extra_options,
             need_update: self.need_conan_install_update,
-            need_install: self.need_conan_install || !cached || toolchain_missing,
+            need_install: self.need_conan_install || !cached,
         })
     }
 
@@ -144,9 +141,12 @@ impl DataContainer<ConanInstallTask> for FileConfig {
     ) -> anyhow::Result<()> {
         if let Some(install) = output {
             let mut cache = self.get_interrupt_repo_cache(repo_name)?.borrow_mut();
-            if let Some(path) = install.toolchain_path {
-                cache.conan_toolchain_path = cache.get_rel_path(&path)?;
-            }
+            cache.conan_toolchain_path = install
+                .toolchain_path
+                .map(|path| cache.get_rel_path(&path))
+                .transpose()?
+                .unwrap_or_default();
+            cache.conan_toolchain_hash = Some(install.toolchain_hash);
             cache.conan_packages = Some(install.packages);
         }
         Ok(())
@@ -334,6 +334,51 @@ mod tests {
         assert!(selected.iter().all(|item| item.root == PathBuf::from("install/foo")));
         let bar = package("Bar", "install/bar", &["Alpha"]);
         assert!(local_package_bindings(vec![foo, bar]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_install_preserves_hash_regardless_of_injection() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("repo-debug-toolchain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("conan_toolchain.cmake");
+        std::fs::write(&path, "original")?;
+        let mut config = FileConfig {
+            executable: RepoConfig {
+                identification_name: "app".into(),
+                ..RepoConfig::empty()
+            },
+            ..FileConfig::default()
+        };
+        config.interrupt_cache.interrupt_repo_cache.insert(
+            "app".into(),
+            RefCell::new(InterruptRepoCache {
+                repo_dir: dir.clone(),
+                ..InterruptRepoCache::default()
+            }),
+        );
+        let save = <FileConfig as DataContainer<ConanInstallTask>>::save_output;
+        let output = |hash| Some(ConanInstallOutput {
+            toolchain_path: Some(path.clone()),
+            toolchain_hash: hash,
+            packages: Vec::new(),
+        });
+        save(&mut config, "app", "conan_install", output(1))?;
+        std::fs::write(&path, "external")?;
+        for managed in [false, true] {
+            config.executable.conan_toolchain_managed_by_cmake = managed;
+            let input = <FileConfig as DataContainer<ConanInstallTask>>::get_input(
+                &config, "app", "conan_install",
+            )?;
+            assert!(!input.need_install);
+            save(&mut config, "app", "conan_install", None)?;
+            let info = config.get_cmake_executor_info("app")?;
+            assert_eq!(info.conan_toolchain_hash, Some(1));
+            assert_eq!(info.conan_toolchain_path.is_some(), !managed);
+        }
+        save(&mut config, "app", "conan_install", output(2))?;
+        assert_eq!(config.get_cmake_executor_info("app")?.conan_toolchain_hash, Some(2));
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

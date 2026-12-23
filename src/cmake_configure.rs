@@ -490,7 +490,12 @@ fn cmake_configure(
                 repo_path.display()
             )
         })?;
-    let fingerprint = CMakeConfigureFingerprint::new(&update_result, &dependencies, repo_config)?;
+    let fingerprint = CMakeConfigureFingerprint::new(
+        &update_result,
+        &dependencies,
+        repo_config,
+        previous.as_ref().ok(),
+    );
     let mode = fingerprint.mode(
         previous.as_ref().ok(),
         repo_config,
@@ -560,6 +565,7 @@ pub struct CMakeConfigureInfo {
     pub need_cmake: bool,
     pub need_cmake_fresh: bool,
     pub conan_toolchain_path: Option<PathBuf>,
+    pub conan_toolchain_hash: Option<HashType>,
     pub extra_options: Vec<String>,
     pub cmake_generator_keyword: String,
 }
@@ -624,24 +630,20 @@ impl CMakeConfigureFingerprint {
         preset: &DevPresetUpdateResult,
         dependencies: &[CMakePackageConfig],
         config: &CMakeConfigureInfo,
-    ) -> anyhow::Result<Self> {
+        previous: Option<&Self>,
+    ) -> Self {
         // 包目录已体现在预设里。只有包名集合参与 Fresh 判断，遍历顺序不应触发刷新。
         let names: BTreeSet<_> = dependencies.iter().map(|package| &package.name).collect();
-        // 项目自行生成的 toolchain 在配置前可能不存在，只跟踪工具实际注入的文件。
-        let toolchain = config
-            .conan_toolchain_path
-            .as_ref()
-            .map(|path| {
-                fs::read(path).with_loc_context(|| {
-                    format!("Failed to read Conan toolchain '{}'", path.display())
-                })
-            })
-            .transpose()?;
-        Ok(Self {
+        // 升级前的安装缓存没有哈希，跳过安装时保留原指纹，不从磁盘推断安装结果。
+        let conan_toolchain_hash = config
+            .conan_toolchain_hash
+            .or_else(|| previous.map(|old| old.conan_toolchain_hash))
+            .unwrap_or_default();
+        Self {
             executing_cmake_hash: hash_value(&(preset.preset_hash, &config.extra_options)),
             executing_fresh_hash: hash_value(&(names, &preset.cmake_generator)),
-            conan_toolchain_hash: hash_value(&toolchain),
-        })
+            conan_toolchain_hash,
+        }
     }
 
     fn mode(
@@ -736,6 +738,7 @@ mod tests {
             need_cmake: false,
             need_cmake_fresh: false,
             conan_toolchain_path: None,
+            conan_toolchain_hash: Some(1),
             extra_options: Vec::new(),
             cmake_generator_keyword: "Visual Studio".into(),
         }
@@ -754,7 +757,9 @@ mod tests {
                 config.conan_toolchain_path.as_deref(),
                 packages,
             )?;
-            CMakeConfigureFingerprint::new(&preset, packages, config)
+            Ok::<_, anyhow::Error>(CMakeConfigureFingerprint::new(
+                &preset, packages, config, None,
+            ))
         };
         let package = |name: &str, dir: &str| CMakePackageConfig {
             name: name.into(),
@@ -803,6 +808,11 @@ mod tests {
         fs::write(&toolchain, "set(X 1)")?;
         let before = make(&config, &packages)?;
         fs::write(&toolchain, "set(X 2)")?;
+        assert_eq!(
+            make(&config, &packages)?.mode(Some(&before), &config, true),
+            Skip
+        );
+        config.conan_toolchain_hash = Some(2);
         assert_eq!(
             make(&config, &packages)?.mode(Some(&before), &config, true),
             Fresh

@@ -88,7 +88,7 @@ repo_debug -c .\multi_repo_debug_param.json --cmake-fresh --conan-update
 
 ### 3.1 日常调试前编译
 
-日常编译直接运行以下命令。预设或配置参数变化、构建缓存缺失时，工具会自动重新配置。首次运行、历史指纹失效、本地注入包名集合变化、切换生成器或工具注入的 Conan toolchain 内容变化时，工具会自动执行 `cmake --fresh`。
+日常编译直接运行以下命令。预设或配置参数变化、构建缓存缺失时，工具会自动重新配置。首次运行、历史指纹失效、本地注入包名集合变化、切换生成器或repo_debug 执行 Conan install 后发现 toolchain 内容变化时，工具会自动执行 `cmake --fresh`。
 
 ```bash
 repo_debug -c .\multi_repo_debug_param.json
@@ -157,7 +157,7 @@ repo_debug -c path\to\multi_repo_debug_param.json
 - `extra_cmake_configure_options`: 该仓库额外 CMake configure 参数
 - `extra_cmake_build_options`: 该仓库额外 CMake build 参数
 - `cmake_generator_keyword`: CMake 生成器的匹配关键字（默认 `"Visual Studio"`）。工具会在仓库的 `CMakeUserPresets.json` / `CMakePresets.json` 中查找 `generator` 字段包含该关键字的预设，并将其作为构建生成器。例如设置 `"Ninja"` 则匹配 `"Ninja"` 或 `"Ninja Multi-Config"` 等预设。
-- `conan_toolchain_managed_by_cmake`: `true` 时不注入 `CMAKE_TOOLCHAIN_FILE`（兼容旧字段名 `use_cmake_conan_files`）
+- `conan_toolchain_managed_by_cmake`: `true` 时不注入 `CMAKE_TOOLCHAIN_FILE`（兼容旧字段名 `use_cmake_conan_files`）。此设置只控制路径注入。项目或用户自行执行 Conan install 不会直接触发下次 Fresh。需要注入的文件缺失时，用 `--conan` 重新生成。
 - `enable`: 是否参与构建分析（默认 `true`）
 
 三组参数分别传给 Conan install、CMake configure 和 CMake build，均为字符串数组，省略时为空。各动作按公共参数、仓库附加参数的顺序逐项传递；重复选项按原生命令规则处理。相对路径以正在执行的仓库目录为基准。CMake install 暂不提供附加参数配置。

@@ -3,6 +3,7 @@ use crate::task::{CoreTask, TaskMeta};
 use diag_trace::command_execution::print_command_force;
 use diag_trace::{self as diag, LocContextExt, anyhow_loc};
 use serde_json::Value;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{path::PathBuf, process::Command};
 
 pub struct ConanInstallInput {
@@ -15,6 +16,7 @@ pub struct ConanInstallInput {
 /// Files and package exports produced by one successful Conan install.
 pub struct ConanInstallOutput {
     pub toolchain_path: Option<PathBuf>,
+    pub toolchain_hash: crate::HashType,
     pub packages: Vec<PackageRoot>,
 }
 
@@ -30,6 +32,17 @@ fn parse_install_output(stdout: &[u8]) -> anyhow::Result<ConanInstallOutput> {
         .and_then(|root| root["generators_folder"].as_str())
         .map(|folder| PathBuf::from(folder).join("conan_toolchain.cmake"))
         .filter(|path| path.is_file());
+    // 只在本工具安装成功后采样。项目配置时可能覆盖同一路径，不能在下次配置时重读。
+    let content = toolchain_path
+        .as_ref()
+        .map(|path| {
+            std::fs::read(path)
+                .with_loc_context(|| format!("Failed to read Conan toolchain '{}'", path.display()))
+        })
+        .transpose()?;
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    let toolchain_hash = hasher.finish();
     let mut packages = Vec::new();
     // serde_json orders object keys lexically. Conan numbers nodes in graph order.
     let mut ordered: Vec<_> = nodes.iter().collect();
@@ -62,6 +75,7 @@ fn parse_install_output(stdout: &[u8]) -> anyhow::Result<ConanInstallOutput> {
     }
     Ok(ConanInstallOutput {
         toolchain_path,
+        toolchain_hash,
         packages,
     })
 }
@@ -108,6 +122,31 @@ impl CoreTask for ConanInstallTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_hash_tracks_generated_content() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("repo-debug-install-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let json = serde_json::to_vec(
+            &serde_json::json!({"graph":{"nodes":{"0":{"generators_folder":dir}}}}),
+        )?;
+        let path = dir.join("conan_toolchain.cmake");
+        let missing = parse_install_output(&json)?;
+        std::fs::write(&path, "set(X 1)")?;
+        let first = parse_install_output(&json)?;
+        assert_ne!(first.toolchain_hash, missing.toolchain_hash);
+        assert_eq!(
+            first.toolchain_hash,
+            parse_install_output(&json)?.toolchain_hash
+        );
+        std::fs::write(&path, "set(X 2)")?;
+        assert_ne!(
+            first.toolchain_hash,
+            parse_install_output(&json)?.toolchain_hash
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn reads_host_packages_in_numeric_graph_order() -> anyhow::Result<()> {

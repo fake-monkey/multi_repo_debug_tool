@@ -23,6 +23,8 @@ pub struct InterruptRepoCache {
     pub repo_dir: PathBuf,
 
     pub conan_toolchain_path: PathBuf,
+    /// 旧缓存未记录安装结果时留空，等下一次 repo_debug 安装后再建立基准。
+    pub conan_toolchain_hash: Option<crate::HashType>,
     /// `None` 表示从未安装过；`Some(空列表)` 表示安装成功但没有导出 CMake 包。
     pub conan_packages: Option<Vec<PackageRoot>>,
 
