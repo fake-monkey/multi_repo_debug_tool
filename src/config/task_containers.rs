@@ -129,7 +129,8 @@ impl DataContainer<ConanInstallTask> for FileConfig {
             repo_dir: cache.repo_dir.clone(),
             extra_options,
             need_update: self.need_conan_install_update,
-            need_install: self.need_conan_install || !cached,
+            // 旧缓存即使保留了全部包，也要由本工具重新安装一次，取得可信的安装哈希。
+            need_install: self.need_conan_install || cache.conan_toolchain_hash.is_none() || !cached,
         })
     }
 
@@ -363,6 +364,16 @@ mod tests {
             toolchain_hash: hash,
             packages: Vec::new(),
         });
+        // 模拟只有有效包列表、没有安装哈希的旧缓存，不能依赖包列表缺失来触发安装。
+        config.get_interrupt_repo_cache("app")?.borrow_mut().conan_packages = Some(Vec::new());
+        for managed in [false, true] {
+            config.executable.conan_toolchain_managed_by_cmake = managed;
+            let input = <FileConfig as DataContainer<ConanInstallTask>>::get_input(
+                &config, "app", "conan_install",
+            )?;
+            assert!(input.need_install);
+            assert!(!input.need_update);
+        }
         save(&mut config, "app", "conan_install", output(1))?;
         std::fs::write(&path, "external")?;
         for managed in [false, true] {

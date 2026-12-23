@@ -634,7 +634,7 @@ impl CMakeConfigureFingerprint {
     ) -> Self {
         // 包目录已体现在预设里。只有包名集合参与 Fresh 判断，遍历顺序不应触发刷新。
         let names: BTreeSet<_> = dependencies.iter().map(|package| &package.name).collect();
-        // 升级前的安装缓存没有哈希，跳过安装时保留原指纹，不从磁盘推断安装结果。
+        // 中断续跑可能跳过已完成的安装任务，此时沿用旧指纹，不从磁盘推断安装结果。
         let conan_toolchain_hash = config
             .conan_toolchain_hash
             .or_else(|| previous.map(|old| old.conan_toolchain_hash))
@@ -652,12 +652,14 @@ impl CMakeConfigureFingerprint {
         config: &CMakeConfigureInfo,
         cache_exists: bool,
     ) -> ConfigureMode {
-        // 丢失指纹时无法判断缓存中是否残留旧的包路径。显式 --cmake 也不能降低刷新级别。
-        let Some(old) = previous else {
+        if config.need_cmake_fresh {
             return ConfigureMode::Fresh;
+        }
+        // 缺少比较基准时先用普通配置建立指纹，保留已有的 CMake 缓存。
+        let Some(old) = previous else {
+            return ConfigureMode::Configure;
         };
-        if config.need_cmake_fresh
-            || self.executing_fresh_hash != old.executing_fresh_hash
+        if self.executing_fresh_hash != old.executing_fresh_hash
             || self.conan_toolchain_hash != old.conan_toolchain_hash
         {
             ConfigureMode::Fresh
@@ -768,7 +770,8 @@ mod tests {
         let packages = [package("A", "a"), package("B", "b")];
         let first = make(&config, &packages)?;
         assert!(serde_json::from_str::<CMakeConfigureFingerprint>("{}").is_err());
-        assert_eq!(first.mode(None, &config, true), Fresh);
+        assert_eq!(first.mode(None, &config, true), Configure);
+        assert_eq!(first.mode(None, &config, false), Configure);
         let previous = Some(&first);
         let reversed = make(&config, &[package("B", "b"), package("A", "a")])?;
         assert_eq!(reversed.mode(previous, &config, true), Skip);
@@ -783,6 +786,7 @@ mod tests {
         assert_eq!(fewer.mode(previous, &config, true), Fresh);
         config.need_cmake = false;
         config.need_cmake_fresh = true;
+        assert_eq!(first.mode(None, &config, true), Fresh);
         assert_eq!(first.mode(previous, &config, true), Fresh);
         config.need_cmake_fresh = false;
         config.extra_options.push("-DFOO=1".into());
