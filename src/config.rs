@@ -6,7 +6,7 @@ use crate::compile_commands::CompileCommandsConfig;
 use crate::conanfile::{DependencyQueryInput, DependencyTopologicalInfo};
 use crate::repo::{self};
 use crate::repo_config::RepoConfig;
-use crate::stable_packages::PackageRoot;
+use crate::cmake_packages::PackageRoot;
 use diag_trace::{LocContextExt, anyhow_loc, err_loc};
 use log::{debug, info, warn};
 use path_absolutize::Absolutize;

@@ -1,4 +1,4 @@
-use crate::stable_packages::{PackageRoot, discover_exports};
+use crate::cmake_packages::{PackageRoot, discover_exports};
 use crate::task::{CoreTask, TaskMeta};
 use diag_trace::command_execution::print_command_force;
 use diag_trace::{self as diag, LocContextExt, anyhow_loc};
@@ -116,7 +116,7 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let path = directory.join("WidgetConfig.cmake");
         std::fs::write(&path, "")?;
-        crate::stable_packages::write_manifest(&directory)?;
+        crate::cmake_packages::write_manifest(&directory)?;
         let json = serde_json::json!({ "graph": { "nodes": {
             "0": { "context": "host", "package_folder": null },
             "10": { "context": "host", "name": "widget_bundle", "package_folder": directory.join(".") },

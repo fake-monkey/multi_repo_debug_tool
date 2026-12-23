@@ -24,7 +24,7 @@ use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-mod stable_packages;
+mod cmake_packages;
 
 use cli::{Cli, ConfigCommand, RepoCommand, RunArgs};
 use cmake_build_install::BuildInstallTask;

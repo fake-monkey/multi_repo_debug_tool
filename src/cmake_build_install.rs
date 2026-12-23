@@ -1,5 +1,5 @@
 use crate::SharedError;
-use crate::stable_packages::{PackageExport, discover_exports, write_manifest};
+use crate::cmake_packages::{PackageExport, discover_exports, write_manifest};
 use crate::{
     build_fix::{
         CommandErrorFixer, FixActionResult, FixContext,

@@ -5,7 +5,7 @@ use crate::cmake_configure::{
 };
 use crate::compile_commands::{CompileCommandsInput, CompileCommandsTask};
 use crate::conan_executor::{ConanInstallInput, ConanInstallOutput, ConanInstallTask};
-use crate::stable_packages::{PackageBinding, PackageRoot};
+use crate::cmake_packages::{PackageBinding, PackageRoot};
 use crate::task::{
     DataContainer, DataContainerBase, FingerprintProvider, IncrementalDataContainer,
 };
@@ -153,21 +153,11 @@ impl DataContainer<ConanInstallTask> for FileConfig {
     }
 }
 
-fn select_package_bindings(
-    roots: Vec<PackageRoot>,
-    conan_packages: &[PackageRoot],
-) -> anyhow::Result<Vec<PackageBinding>> {
-    let mut local_names = HashSet::new();
+fn local_package_bindings(roots: Vec<PackageRoot>) -> anyhow::Result<Vec<PackageBinding>> {
     let mut bindings: BTreeMap<String, PackageBinding> = BTreeMap::new();
     for package in roots {
-        local_names.insert(package.name.to_ascii_lowercase());
-        let package_name = conan_packages
-            .iter()
-            .find(|conan| conan.name.eq_ignore_ascii_case(&package.name))
-            .map_or(&package.name, |conan| &conan.name);
         for export in package.exports {
             let binding = PackageBinding {
-                package_name: package_name.clone(),
                 root: package.root.clone(),
                 export,
             };
@@ -191,22 +181,6 @@ fn select_package_bindings(
                     );
                 }
             }
-        }
-    }
-    // Source selection is per Conan package. Never mix exports from two roots of the same package.
-    // Across Conan packages, keep the first CMake export in graph order and Config path order.
-    for package in conan_packages {
-        if local_names.contains(&package.name.to_ascii_lowercase()) {
-            continue;
-        }
-        for export in &package.exports {
-            bindings
-                .entry(export.name.clone())
-                .or_insert_with(|| PackageBinding {
-                    package_name: package.name.clone(),
-                    root: package.root.clone(),
-                    export: export.clone(),
-                });
         }
     }
     Ok(bindings.into_values().collect())
@@ -246,12 +220,8 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
             all_dep_info.extend(cache.cmake_packages.iter().cloned());
         }
 
-        let cache = self.get_interrupt_repo_cache(name)?.borrow();
-        let packages = cache
-            .conan_packages
-            .as_deref()
-            .ok_or_else(|| anyhow_loc!("No Conan install result for '{}'", name))?;
-        let dependencies = select_package_bindings(all_dep_info, packages)?;
+        // 只覆盖参与联调的本地导出，其余包由项目和 Conan toolchain 解析。
+        let dependencies = local_package_bindings(all_dep_info)?;
         let cmake_executor_info = self.get_cmake_executor_info(name)?;
         Ok(CMakeConfigureInput {
             repo_config: cmake_executor_info,
@@ -341,8 +311,8 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn local_package_replaces_the_whole_conan_package() -> anyhow::Result<()> {
-        use crate::stable_packages::PackageExport;
+    fn only_unambiguous_local_exports_are_bound() -> anyhow::Result<()> {
+        use crate::cmake_packages::PackageExport;
 
         let package = |name: &str, root: &str, exports: &[&str]| PackageRoot {
             name: name.into(),
@@ -355,23 +325,15 @@ mod tests {
                 })
                 .collect(),
         };
-        let conan = [
-            package("foo", "cache/foo", &["Alpha", "Beta"]),
-            package("bar", "cache/bar", &["Bar"]),
-        ];
-        let selected =
-            select_package_bindings(vec![package("Foo", "install/foo", &["Alpha"])], &conan)?;
+        assert!(local_package_bindings(Vec::new())?.is_empty());
+        let foo = package("Foo", "install/foo", &["Alpha", "Beta"]);
+        let selected = local_package_bindings(vec![foo.clone(), foo.clone()])?;
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].export.name, "Alpha");
-        assert_eq!(selected[0].package_name, "foo");
-        assert_eq!(selected[0].root, PathBuf::from("install/foo"));
-        assert_eq!(selected[1].export.name, "Bar");
-
-        let restored = select_package_bindings(Vec::new(), &conan)?;
-        assert_eq!(restored[0].package_name, selected[0].package_name);
-        assert_eq!(restored[0].export.config, selected[0].export.config);
-        assert_eq!(restored[0].root, PathBuf::from("cache/foo"));
-        assert!(restored.iter().any(|binding| binding.export.name == "Beta"));
+        assert_eq!(selected[1].export.name, "Beta");
+        assert!(selected.iter().all(|item| item.root == PathBuf::from("install/foo")));
+        let bar = package("Bar", "install/bar", &["Alpha"]);
+        assert!(local_package_bindings(vec![foo, bar]).is_err());
         Ok(())
     }
 

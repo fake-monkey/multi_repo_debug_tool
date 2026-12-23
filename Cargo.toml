@@ -31,8 +31,5 @@ unified-access = { workspace = true }
 vs-clang-power-tools = { workspace = true }
 git_tool = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-junction = "1"
-
 [build-dependencies]
 winres = "0.1"

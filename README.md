@@ -88,7 +88,7 @@ repo_debug -c .\multi_repo_debug_param.json --cmake-fresh --conan-update
 
 ### 3.1 日常调试前编译（无需 Conan/CMake 刷新）
 
-稳定目录部署可能更新共享 Conan 包文件的修改时间。其他工作区若消费同一个文件，也可能因此重新编译。
+从使用目录链接的旧版本升级后，或禁用本地依赖、切回 Conan 包后，请先对受影响的消费方仓库执行一次 `--cmake-fresh`，清除 CMake 缓存中旧的包路径。例如，刷新所有仓库可运行 `repo_debug -c .\multi_repo_debug_param.json --cmake-fresh`。
 
 ```bash
 repo_debug -c .\multi_repo_debug_param.json

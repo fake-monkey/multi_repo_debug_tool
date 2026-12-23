@@ -1,5 +1,5 @@
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
-use crate::stable_packages::{self, PackageBinding};
+use crate::cmake_packages::PackageBinding;
 use crate::task::{IncrementalTask, TaskMeta};
 use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
 use log::{debug, info};
@@ -452,13 +452,15 @@ fn cmake_configure(
 ) -> anyhow::Result<CMakeConfigureOutput> {
     let repo_path = &repo_config.repo_path;
     let cpp_build_config = repo_config.build_config.as_str();
-    let deployment_started = std::time::Instant::now();
-    let dependencies = stable_packages::deploy(repo_path, packages)?;
-    debug!(
-        "Stable dependency deployment for '{}' took {:?}",
-        repo_path.display(),
-        deployment_started.elapsed()
-    );
+    let dependencies = packages
+        .iter()
+        .map(|package| {
+            Ok(CMakePackageConfig {
+                name: package.export.name.clone(),
+                directory: package.config_directory()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let update_result = prepare_dev_preset(
         &repo_path,
         &cpp_build_config,
@@ -673,6 +675,16 @@ mod tests {
                 serde_json::json!(directory)
             );
         }
+
+        prepare(&[]).unwrap();
+        let (_, cleared) = cmake_presets::parse_cmake_presets(&repo).unwrap();
+        let preset = cleared.configure_presets.iter()
+            .find(|preset| preset.borrow().name == DEV_PRESET_NAME)
+            .unwrap()
+            .borrow();
+        let variables = preset.cache_variables.as_ref().unwrap();
+        assert!(!variables.contains_key("Codec_DIR"));
+        assert!(!variables.contains_key("widgets_DIR"));
 
         let duplicate = [package("Codec", "codec"), package("Codec", "codec")];
         assert!(prepare(&duplicate).is_ok());
