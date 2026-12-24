@@ -43,7 +43,7 @@ pub struct InterruptRepoCache {
 
     /// 当前仓库最后一次 CMake configure 实际选中的 generator。
     pub cmake_generator: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub use_sccache: bool,
 
     /// 可直接访问的cmake install目录

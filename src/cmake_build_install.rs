@@ -159,7 +159,7 @@ fn build_with_auto_fix(
         );
         vs_dev_env.apply_to_ninja_command(cmake_generator, &mut build_cmd)?;
         // 每次重试都只修改本仓的子进程环境，避免并行任务串用包目录。
-        if let Some(packages) = sccache_packages.filter(|_| cmake_generator.contains("Ninja")) {
+        if let Some(packages) = sccache_packages {
             let source = std::path::absolute(repo_path)?;
             let binary = std::path::absolute(repo_path.join(rel_binary_prefix))?;
             let mut roots = vec![source, binary];

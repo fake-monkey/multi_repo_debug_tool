@@ -146,7 +146,7 @@ repo_debug -c path\to\multi_repo_debug_param.json
 - `config`: 构建类型（`Debug` / `Release` / `RelWithDebInfo` / `MinSizeRel`）
 - `common_conan_install_options`: 全仓共用 Conan install 参数
 - `common_cmake_configure_options`: 全仓共用 CMake configure 参数
-- `sccache`：Ninja 和 Ninja Multi-Config 默认在 PATH 中找到 sccache.exe 时自动启用 C++ 编译缓存。设为 `false` 可关闭，设为 `true` 或省略字段恢复自动检测。已有其他 C++ launcher 时优先保留。
+- `sccache`：Ninja 和 Ninja Multi-Config 默认在 PATH 中找到 sccache.exe 时自动启用 C++ 编译缓存。设为 `false` 可关闭，设为 `true` 或省略字段恢复自动检测。repo_debug 在配置时统一设置或清除 CMAKE_CXX_COMPILER_LAUNCHER。
 - `common_cmake_build_options`: 全仓共用 CMake build 参数
 - `compile_commands_config`: `compile_commands.json` 相关配置
 
