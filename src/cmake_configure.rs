@@ -631,8 +631,6 @@ enum ConfigureMode {
 
 #[derive(Serialize, Deserialize)]
 pub struct CMakeConfigureFingerprint {
-    #[serde(default)]
-    sccache: bool,
     executing_cmake_hash: HashType,
     executing_fresh_hash: HashType,
     conan_toolchain_hash: HashType,
@@ -654,8 +652,11 @@ impl CMakeConfigureFingerprint {
             .or_else(|| previous.map(|old| old.conan_toolchain_hash))
             .unwrap_or_default();
         Self {
-            executing_cmake_hash: hash_value(&(preset.preset_hash, &config.extra_options)),
-            sccache: use_sccache,
+            executing_cmake_hash: hash_value(&(
+                preset.preset_hash,
+                &config.extra_options,
+                use_sccache,
+            )),
             executing_fresh_hash: hash_value(&(names, &preset.cmake_generator)),
             conan_toolchain_hash,
         }
@@ -679,7 +680,6 @@ impl CMakeConfigureFingerprint {
         {
             ConfigureMode::Fresh
         } else if config.need_cmake
-            || self.sccache != old.sccache
             || !cache_exists
             || self.executing_cmake_hash != old.executing_cmake_hash
         {
