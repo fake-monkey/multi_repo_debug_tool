@@ -39,6 +39,8 @@ impl FileConfig {
         extra_cmake_configure_options.extend(repo_config.extra_cmake_configure_options.clone());
 
         Ok(CMakeConfigureInfo {
+            sccache: self.sccache.unwrap_or(true) && std::env::var_os("PATH")
+                .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("sccache.exe").is_file())),
             repo_path: repo_dir.clone(),
             build_config: self.config.clone(),
             need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
@@ -241,6 +243,9 @@ impl DataContainer<BuildInstallTask> for FileConfig {
         let repo_cache = cache.borrow();
 
         Ok(BuildInstallInput {
+            sccache_packages: repo_cache.use_sccache.then(|| {
+                repo_cache.conan_packages.iter().flatten().map(|pkg| pkg.root.clone()).collect()
+            }),
             repo_path: repo_cache.repo_dir.clone(),
             build_config: self.config.clone(),
             need_install: name != self.executable.identification_name, // 可执行程序不安装，只构建

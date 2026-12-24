@@ -44,6 +44,7 @@ fn parse_cmake_project_name_from_cache(build_dir: &Path) -> anyhow::Result<Strin
 }
 
 struct DevPresetUpdateResult {
+    has_launcher: bool,
     preset_hash: HashType,
     binary_dir: PathBuf,
     install_dir: PathBuf,
@@ -52,6 +53,7 @@ struct DevPresetUpdateResult {
 }
 
 struct DevPresetBaseUpdateResult {
+    has_launcher: bool,
     preset_hash: HashType,
     /// 匹配的 CMake preset 中的 `binaryDir` 原始字符串，缺省时取默认值。
     /// 由 `prepare_dev_preset` 展开宏并转换为相对仓库根目录的路径。
@@ -187,6 +189,7 @@ fn prepare_dev_preset(
     );
 
     let DevPresetBaseUpdateResult {
+        has_launcher,
         preset_hash,
         binary_dir: raw_binary_dir,
         install_dir: raw_install_dir,
@@ -229,6 +232,7 @@ fn prepare_dev_preset(
     }
 
     Ok(DevPresetUpdateResult {
+        has_launcher,
         preset_hash,
         binary_dir,
         install_dir,
@@ -385,6 +389,9 @@ fn update_dev_preset_from_base(
     }
 
     Ok(DevPresetBaseUpdateResult {
+        has_launcher: [&*base_preset, &*dev_preset].iter().any(|preset| {
+            preset.cache_variables.as_ref().is_some_and(|vars| vars.contains_key("CMAKE_CXX_COMPILER_LAUNCHER"))
+        }),
         preset_hash: hash_value(&(&*base_preset, &*dev_preset)),
         binary_dir: binary_dir.to_string(),
         install_dir: install_dir.to_string(),
@@ -490,17 +497,32 @@ fn cmake_configure(
                 repo_path.display()
             )
         })?;
-    let fingerprint = CMakeConfigureFingerprint::new(
+    let mut fingerprint = CMakeConfigureFingerprint::new(
         &update_result,
         &dependencies,
         repo_config,
         previous.as_ref().ok(),
     );
-    let mode = fingerprint.mode(
+    let cache = fs::read_to_string(cmake_binary_dir.join("CMakeCache.txt")).unwrap_or_default();
+    // 中断缓存可能丢失，launcher 的归属必须随实际构建目录保存。
+    let owned = cache.lines().any(|line| line == "REPO_DEBUG_SCCACHE:INTERNAL=ON");
+    let launcher = cache.lines().find_map(|line| {
+        line.strip_prefix("CMAKE_CXX_COMPILER_LAUNCHER:")?.split_once('=').map(|(_, value)| value)
+    });
+    if fingerprint.sccache && (update_result.has_launcher || launcher.is_some_and(|value| !owned || value != "sccache")
+        || repo_config.extra_options.iter().any(|arg| arg.contains("CMAKE_CXX_COMPILER_LAUNCHER"))
+        || std::env::var_os("CMAKE_CXX_COMPILER_LAUNCHER").is_some()) {
+        log::warn!("Preserving existing CMAKE_CXX_COMPILER_LAUNCHER in {}", repo_path.display());
+        fingerprint.sccache = false;
+    }
+    let mut mode = fingerprint.mode(
         previous.as_ref().ok(),
         repo_config,
         cmake_binary_dir.join("CMakeCache.txt").is_file(),
     );
+    if mode == ConfigureMode::Skip && (owned != fingerprint.sccache || (owned && launcher.is_none())) {
+        mode = ConfigureMode::Configure;
+    }
     debug!(
         "CMake configuration for '{}': {mode:?}",
         repo_path.display()
@@ -513,6 +535,14 @@ fn cmake_configure(
             .current_dir(&repo_path);
         if mode == ConfigureMode::Fresh {
             configure_cmd.arg("--fresh");
+        }
+        if fingerprint.sccache {
+            configure_cmd.args(["-DCMAKE_CXX_COMPILER_LAUNCHER=sccache", "-DREPO_DEBUG_SCCACHE:INTERNAL=ON"]);
+        } else if owned {
+            if launcher == Some("sccache") && !update_result.has_launcher {
+                configure_cmd.arg("-UCMAKE_CXX_COMPILER_LAUNCHER");
+            }
+            configure_cmd.arg("-UREPO_DEBUG_SCCACHE");
         }
         let extra_args = &repo_config.extra_options;
         if !extra_args.is_empty() {
@@ -551,6 +581,7 @@ fn cmake_configure(
     }
     let project_name = parse_cmake_project_name_from_cache(&cmake_binary_dir)?;
     let output = CMakeConfigureOutput {
+        use_sccache: fingerprint.sccache,
         cmake_project_name: project_name,
         install_prefix,
         cmake_binary_dir,
@@ -560,6 +591,7 @@ fn cmake_configure(
 }
 
 pub struct CMakeConfigureInfo {
+    pub sccache: bool,
     pub repo_path: PathBuf,
     pub build_config: String,
     pub need_cmake: bool,
@@ -583,6 +615,7 @@ pub struct CMakeConfigureInput {
 }
 
 pub struct CMakeConfigureOutput {
+    pub use_sccache: bool,
     pub cmake_project_name: String,
     pub install_prefix: PathBuf,
     pub cmake_binary_dir: PathBuf,
@@ -620,6 +653,8 @@ enum ConfigureMode {
 
 #[derive(Serialize, Deserialize)]
 pub struct CMakeConfigureFingerprint {
+    #[serde(default)]
+    sccache: bool,
     executing_cmake_hash: HashType,
     executing_fresh_hash: HashType,
     conan_toolchain_hash: HashType,
@@ -641,6 +676,7 @@ impl CMakeConfigureFingerprint {
             .unwrap_or_default();
         Self {
             executing_cmake_hash: hash_value(&(preset.preset_hash, &config.extra_options)),
+            sccache: config.sccache && preset.cmake_generator.contains("Ninja"),
             executing_fresh_hash: hash_value(&(names, &preset.cmake_generator)),
             conan_toolchain_hash,
         }
@@ -664,6 +700,7 @@ impl CMakeConfigureFingerprint {
         {
             ConfigureMode::Fresh
         } else if config.need_cmake
+            || self.sccache != old.sccache
             || !cache_exists
             || self.executing_cmake_hash != old.executing_cmake_hash
         {
@@ -742,8 +779,29 @@ mod tests {
             conan_toolchain_path: None,
             conan_toolchain_hash: Some(1),
             extra_options: Vec::new(),
+            sccache: false,
             cmake_generator_keyword: "Visual Studio".into(),
         }
+    }
+
+    #[test]
+    fn launcher_switch_reconfigures_once_per_transition() -> anyhow::Result<()> {
+        use ConfigureMode::*;
+        let repo = create_test_preset_repo("build", "install");
+        let mut config = test_config(&repo);
+        let mut preset = prepare_dev_preset(&repo, "Debug", "Visual Studio", None, &[])?;
+        for generator in ["Ninja", "Ninja Multi-Config"] {
+            preset.cmake_generator = generator.into();
+            let off = CMakeConfigureFingerprint::new(&preset, &[], &config, None);
+            config.sccache = true;
+            let on = CMakeConfigureFingerprint::new(&preset, &[], &config, Some(&off));
+            assert_eq!(on.mode(Some(&off), &config, true), Configure);
+            assert_eq!(on.mode(Some(&on), &config, true), Skip);
+            config.sccache = false;
+            assert_eq!(off.mode(Some(&on), &config, true), Configure);
+        }
+        fs::remove_dir_all(repo)?;
+        Ok(())
     }
 
     #[test]

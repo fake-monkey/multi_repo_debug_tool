@@ -15,6 +15,7 @@ use std::rc::Rc;
 use walkdir::WalkDir;
 
 pub struct BuildInstallInput {
+    pub sccache_packages: Option<Vec<PathBuf>>,
     pub repo_path: PathBuf,
     pub build_config: String,
     pub need_install: bool,
@@ -128,6 +129,7 @@ fn build_with_auto_fix(
     repo_path: &Path,
     extra_options: &[String],
     cmake_generator: &str,
+    sccache_packages: Option<&[PathBuf]>,
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
 ) -> anyhow::Result<()> {
     let mut ctx = FixContext {
@@ -156,6 +158,17 @@ fn build_with_auto_fix(
             extra_options,
         );
         vs_dev_env.apply_to_ninja_command(cmake_generator, &mut build_cmd)?;
+        // 每次重试都只修改本仓的子进程环境，避免并行任务串用包目录。
+        if let Some(packages) = sccache_packages.filter(|_| cmake_generator.contains("Ninja")) {
+            let source = std::path::absolute(repo_path)?;
+            let binary = std::path::absolute(repo_path.join(rel_binary_prefix))?;
+            let mut roots = vec![source, binary];
+            build_cmd.env("SCCACHE_PCH_BASEDIRS", std::env::join_paths(&roots)?);
+            for package in packages {
+                roots.push(std::path::absolute(package)?);
+            }
+            build_cmd.env("SCCACHE_BASEDIRS", std::env::join_paths(roots)?);
+        }
         let build_result = diag::command_execution::execute_and_print_output_force(&mut build_cmd);
         match build_result {
             Ok(_) => return Ok(()),
@@ -278,6 +291,7 @@ fn build_and_install(
         &repo_path,
         &repo_config.extra_options,
         &repo_config.cmake_generator,
+        repo_config.sccache_packages.as_deref(),
         vs_dev_env,
     )?;
     debug!(

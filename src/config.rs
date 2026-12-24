@@ -43,6 +43,8 @@ pub struct InterruptRepoCache {
 
     /// 当前仓库最后一次 CMake configure 实际选中的 generator。
     pub cmake_generator: String,
+    #[serde(skip)]
+    pub use_sccache: bool,
 
     /// 可直接访问的cmake install目录
     pub install_prefix: PathBuf,
@@ -110,6 +112,9 @@ pub struct FileConfig {
 
     #[serde(default)]
     pub common_cmake_build_options: Vec<String>,
+
+    #[serde(default)]
+    pub sccache: Option<bool>,
 
     #[serde(default)]
     pub common_cmake_configure_options: Vec<String>,
@@ -466,6 +471,7 @@ impl FileConfig {
         repo_cache.install_prefix = repo_cache.get_rel_path(&output.install_prefix)?;
         repo_cache.cmake_project_name = output.cmake_project_name;
         repo_cache.cmake_generator = output.cmake_generator;
+        repo_cache.use_sccache = output.use_sccache;
         Ok(())
     }
 
