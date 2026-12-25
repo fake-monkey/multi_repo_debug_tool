@@ -483,13 +483,8 @@ fn cmake_configure(
             )
         })?;
     let use_sccache = repo_config.sccache && update_result.cmake_generator.contains("Ninja");
-    let fingerprint = CMakeConfigureFingerprint::new(
-        &update_result,
-        &dependencies,
-        repo_config,
-        use_sccache,
-        previous.as_ref().ok(),
-    );
+    let fingerprint =
+        CMakeConfigureFingerprint::new(&update_result, &dependencies, repo_config, use_sccache);
     let mode = fingerprint.mode(
         previous.as_ref().ok(),
         repo_config,
@@ -642,7 +637,6 @@ pub struct CMakeConfigureFingerprint {
     executing_cmake_hash: HashType,
     executing_fresh_hash: HashType,
     local_package_names: BTreeSet<String>,
-    conan_toolchain_hash: HashType,
 }
 
 impl CMakeConfigureFingerprint {
@@ -651,22 +645,18 @@ impl CMakeConfigureFingerprint {
         dependencies: &[CMakePackageConfig],
         config: &CMakeConfigureInfo,
         use_sccache: bool,
-        previous: Option<&Self>,
     ) -> Self {
-        // 中断续跑可能跳过已完成的安装任务，此时沿用旧指纹，不从磁盘推断安装结果。
-        let conan_toolchain_hash = config
-            .conan_toolchain_hash
-            .or_else(|| previous.map(|old| old.conan_toolchain_hash))
-            .unwrap_or_default();
         Self {
             executing_cmake_hash: hash_value(&(
                 preset.preset_hash,
                 &config.extra_options,
                 use_sccache,
             )),
-            executing_fresh_hash: hash_value(&(&preset.cmake_generator,)),
+            executing_fresh_hash: hash_value(&(
+                &preset.cmake_generator,
+                config.conan_toolchain_hash,
+            )),
             local_package_names: dependencies.iter().map(|pkg| pkg.name.clone()).collect(),
-            conan_toolchain_hash,
         }
     }
 
@@ -683,9 +673,7 @@ impl CMakeConfigureFingerprint {
         let Some(old) = previous else {
             return ConfigureMode::Configure;
         };
-        if self.executing_fresh_hash != old.executing_fresh_hash
-            || self.conan_toolchain_hash != old.conan_toolchain_hash
-        {
+        if self.executing_fresh_hash != old.executing_fresh_hash {
             ConfigureMode::Fresh
         } else if self.local_package_names != old.local_package_names
             || config.need_cmake
@@ -779,8 +767,8 @@ mod tests {
         let repo = create_test_preset_repo("build", "install");
         let config = test_config(&repo);
         let preset = prepare_dev_preset(&repo, "Debug", "Visual Studio", None, &[])?;
-        let off = CMakeConfigureFingerprint::new(&preset, &[], &config, false, None);
-        let on = CMakeConfigureFingerprint::new(&preset, &[], &config, true, Some(&off));
+        let off = CMakeConfigureFingerprint::new(&preset, &[], &config, false);
+        let on = CMakeConfigureFingerprint::new(&preset, &[], &config, true);
         assert_eq!(on.mode(Some(&off), &config, true), Configure);
         assert_eq!(on.mode(Some(&on), &config, true), Skip);
         assert_eq!(off.mode(Some(&on), &config, true), Configure);
@@ -802,7 +790,7 @@ mod tests {
                 packages,
             )?;
             Ok::<_, anyhow::Error>(CMakeConfigureFingerprint::new(
-                &preset, packages, config, false, None,
+                &preset, packages, config, false,
             ))
         };
         let package = |name: &str, dir: &str| CMakePackageConfig {
