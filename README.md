@@ -88,7 +88,7 @@ repo_debug -c .\multi_repo_debug_param.json --cmake-fresh --conan-update
 
 ### 3.1 日常调试前编译
 
-日常编译直接运行以下命令。首次运行、历史指纹缺失或无法解析、预设或配置参数变化、构建缓存缺失时，工具会自动执行普通 CMake 配置。本地注入包名集合变化、切换生成器或 repo_debug 执行 Conan install 后发现 toolchain 内容变化时，工具会自动执行 `cmake --fresh`。
+日常联调默认复用已有依赖，详见[外部依赖的更新原则](./docs/设计文档.md#外部依赖的更新时机由开发者决定)。首次运行、历史指纹缺失或无法解析、预设或配置参数变化、本地联调包增减、构建缓存缺失时，工具会自动执行普通 CMake 配置。切换生成器或 repo_debug 执行 Conan install 后发现 toolchain 内容变化时，工具会自动执行 `cmake --fresh`。
 
 ```bash
 repo_debug -c .\multi_repo_debug_param.json
