@@ -28,13 +28,6 @@ pub struct PackageExport {
     pub config: PathBuf,
 }
 
-/// A local export selected for injection into a consumer preset.
-#[derive(Debug, Eq, PartialEq)]
-pub struct PackageBinding {
-    pub root: PathBuf,
-    pub export: PackageExport,
-}
-
 /// The package manifest already indexes its files, so discovery avoids walking the install tree.
 pub fn discover_exports(root: &Path) -> anyhow::Result<Vec<PackageExport>> {
     let mut exports = Vec::new();
@@ -148,17 +141,16 @@ fn read_manifest(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, String>> {
     Ok(files)
 }
 
-impl PackageBinding {
-    pub fn config_directory(&self) -> anyhow::Result<PathBuf> {
+impl PackageExport {
+    pub fn config_directory(&self, root: &Path) -> anyhow::Result<PathBuf> {
         // 缓存的导出路径可能已失效。提前报错，避免 CMake 静默回退到缓存包。
-        validate_relative(&self.export.config)?;
-        let config = self.root.join(&self.export.config);
+        validate_relative(&self.config)?;
+        let config = root.join(&self.config);
         if !config.is_file() {
             return err_loc!("Missing CMake package config '{}'", config.display());
         }
-        Ok(self
-            .root
-            .join(self.export.config.parent().unwrap_or(Path::new(""))))
+        Ok(root
+            .join(self.config.parent().unwrap_or(Path::new(""))))
     }
 }
 
@@ -180,20 +172,14 @@ mod manifest_tests {
     fn local_configs_must_exist_under_the_install_root() -> anyhow::Result<()> {
         let root =
             create_install_tree(&[("FooConfig.cmake", ""), ("lib/cmake/BarConfig.cmake", "")])?;
-        let binding = |config: &str| PackageBinding {
-            root: root.clone(),
-            export: PackageExport {
-                name: "Foo".into(),
-                config: config.into(),
-            },
-        };
-        assert_eq!(binding("FooConfig.cmake").config_directory()?, root);
-        assert_eq!(
-            binding("lib/cmake/BarConfig.cmake").config_directory()?,
-            root.join("lib/cmake")
-        );
-        assert!(binding("MissingConfig.cmake").config_directory().is_err());
-        assert!(binding("../FooConfig.cmake").config_directory().is_err());
+        let directory = |config: &str| PackageExport {
+            name: "Foo".into(),
+            config: config.into(),
+        }.config_directory(&root);
+        assert_eq!(directory("FooConfig.cmake")?, root);
+        assert_eq!(directory("lib/cmake/BarConfig.cmake")?, root.join("lib/cmake"));
+        assert!(directory("MissingConfig.cmake").is_err());
+        assert!(directory("../FooConfig.cmake").is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }

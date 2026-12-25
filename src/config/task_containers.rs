@@ -5,7 +5,8 @@ use crate::cmake_configure::{
 };
 use crate::compile_commands::{CompileCommandsInput, CompileCommandsTask};
 use crate::conan_executor::{ConanInstallInput, ConanInstallOutput, ConanInstallTask};
-use crate::cmake_packages::{PackageBinding, PackageRoot};
+use crate::cmake_packages::PackageRoot;
+use crate::cmake_configure::CMakePackageConfig;
 use crate::task::{
     DataContainer, DataContainerBase, FingerprintProvider, IncrementalDataContainer,
 };
@@ -156,37 +157,20 @@ impl DataContainer<ConanInstallTask> for FileConfig {
     }
 }
 
-fn local_package_bindings(roots: Vec<PackageRoot>) -> anyhow::Result<Vec<PackageBinding>> {
-    let mut bindings: BTreeMap<String, PackageBinding> = BTreeMap::new();
+fn local_package_dirs(roots: Vec<PackageRoot>) -> anyhow::Result<Vec<CMakePackageConfig>> {
+    let mut dirs = BTreeMap::new();
     for package in roots {
         for export in package.exports {
-            let binding = PackageBinding {
-                root: package.root.clone(),
-                export,
-            };
-            let name = binding.export.name.clone();
-            match bindings.entry(name) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(binding);
-                }
-                std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &binding => {}
-                std::collections::btree_map::Entry::Occupied(entry)
-                    if entry.get().root == binding.root
-                        && entry.get().export.config.parent() == binding.export.config.parent() => {
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    let first = entry.get();
-                    return err_loc!(
-                        "Local CMake package '{}' is exported by both '{}' and '{}'",
-                        entry.key(),
-                        first.root.join(&first.export.config).display(),
-                        binding.root.join(&binding.export.config).display()
-                    );
+            let directory = export.config_directory(&package.root)?;
+            if let Some(first) = dirs.insert(export.name.clone(), directory.clone()) {
+                if first != directory {
+                    return err_loc!("Local CMake package '{}' has conflicting directories '{}' and '{}'",
+                        export.name, first.display(), directory.display());
                 }
             }
         }
     }
-    Ok(bindings.into_values().collect())
+    Ok(dirs.into_iter().map(|(name, directory)| CMakePackageConfig { name, directory }).collect())
 }
 
 impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
@@ -224,11 +208,21 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
         }
 
         // 只覆盖参与联调的本地导出，其余包由项目和 Conan toolchain 解析。
-        let dependencies = local_package_bindings(all_dep_info)?;
+        let local_package_dirs = local_package_dirs(all_dep_info)?;
+        let cache = self.get_interrupt_repo_cache(name)?.borrow();
+        // 保留 Conan 图顺序，由配置任务决定使用哪个同名导出。
+        let mut conan_package_dirs = BTreeMap::new();
+        for package in cache.conan_packages.iter().flatten() {
+            for export in &package.exports {
+                conan_package_dirs.entry(export.name.clone()).or_insert_with(Vec::new)
+                    .push(export.config_directory(&package.root)?);
+            }
+        }
         let cmake_executor_info = self.get_cmake_executor_info(name)?;
         Ok(CMakeConfigureInput {
             repo_config: cmake_executor_info,
-            dependencies,
+            local_package_dirs,
+            conan_package_dirs,
         })
     }
     fn save_output(&mut self, repo_name: &str, output: CMakeConfigureOutput) -> anyhow::Result<()> {
@@ -331,15 +325,23 @@ mod tests {
                 })
                 .collect(),
         };
-        assert!(local_package_bindings(Vec::new())?.is_empty());
-        let foo = package("Foo", "install/foo", &["Alpha", "Beta"]);
-        let selected = local_package_bindings(vec![foo.clone(), foo.clone()])?;
+        let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let foo_root = temp.join("foo");
+        let bar_root = temp.join("bar");
+        for root in [&foo_root, &bar_root] {
+            std::fs::create_dir_all(root.join("cmake"))?;
+            for name in ["Alpha", "Beta"] {
+                std::fs::write(root.join(format!("cmake/{name}Config.cmake")), "")?;
+            }
+        }
+        let foo = package("Foo", foo_root.to_str().unwrap(), &["Alpha", "Beta"]);
+        let selected = local_package_dirs(vec![foo.clone(), foo.clone()])?;
         assert_eq!(selected.len(), 2);
-        assert_eq!(selected[0].export.name, "Alpha");
-        assert_eq!(selected[1].export.name, "Beta");
-        assert!(selected.iter().all(|item| item.root == PathBuf::from("install/foo")));
-        let bar = package("Bar", "install/bar", &["Alpha"]);
-        assert!(local_package_bindings(vec![foo, bar]).is_err());
+        assert_eq!(selected[0].name, "Alpha");
+        assert_eq!(selected[1].name, "Beta");
+        let bar = package("Bar", bar_root.to_str().unwrap(), &["Alpha"]);
+        assert!(local_package_dirs(vec![foo, bar]).is_err());
+        std::fs::remove_dir_all(temp)?;
         Ok(())
     }
 

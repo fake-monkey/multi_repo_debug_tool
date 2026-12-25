@@ -1,5 +1,5 @@
 use crate::HashType;
-use crate::cmake_packages::PackageBinding;
+
 use crate::cmake_presets::{self, CMakePresets, ConfigurePreset};
 use crate::task::{IncrementalTask, TaskMeta};
 use diag_trace::{self as diag, LocContextExt, err_loc, loc_context};
@@ -455,21 +455,13 @@ fn find_based_preset(
 
 fn cmake_configure(
     repo_config: &CMakeConfigureInfo,
-    packages: &[PackageBinding],
+    dependencies: &[CMakePackageConfig],
+    conan_package_dirs: &BTreeMap<String, Vec<PathBuf>>,
     previous: &anyhow::Result<CMakeConfigureFingerprint>,
     vs_dev_env: &crate::vs_dev_env::VsDevEnv,
 ) -> anyhow::Result<(CMakeConfigureOutput, CMakeConfigureFingerprint)> {
     let repo_path = &repo_config.repo_path;
     let cpp_build_config = repo_config.build_config.as_str();
-    let dependencies = packages
-        .iter()
-        .map(|package| {
-            Ok(CMakePackageConfig {
-                name: package.export.name.clone(),
-                directory: package.config_directory()?,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
     let update_result = prepare_dev_preset(
         &repo_path,
         &cpp_build_config,
@@ -515,6 +507,21 @@ fn cmake_configure(
             .current_dir(&repo_path);
         if mode == ConfigureMode::Fresh {
             configure_cmd.arg("--fresh");
+        } else if let Ok(old) = previous {
+            // 仅恢复退出联调的包，避免新工具链改变其他包已有的缓存选择。
+            for name in old.local_package_names.difference(&fingerprint.local_package_names) {
+                if let Some(dir) = conan_package_dirs.get(name).and_then(|dirs| dirs.first()) {
+                    let mut arg = std::ffi::OsString::from(format!("-D{name}_DIR="));
+                    arg.push(dir);
+                    configure_cmd.arg(arg);
+                } else {
+                    // 清除后项目自行生成的 Conan 工具链可能为该包提供新路径。
+                    if name.contains(['*', '?']) {
+                        return err_loc!("Unsafe CMake cache glob for package '{}'", name);
+                    }
+                    configure_cmd.arg("-U").arg(format!("{name}_DIR"));
+                }
+            }
         }
         // 配置和构建共用同一指纹，--fresh 前的旧缓存不参与决策。
         configure_cmd.arg(if use_sccache {
@@ -589,7 +596,8 @@ pub struct CMakePackageConfig {
 
 pub struct CMakeConfigureInput {
     pub repo_config: CMakeConfigureInfo,
-    pub dependencies: Vec<PackageBinding>,
+    pub local_package_dirs: Vec<CMakePackageConfig>,
+    pub conan_package_dirs: BTreeMap<String, Vec<PathBuf>>,
 }
 
 pub struct CMakeConfigureOutput {
@@ -633,6 +641,7 @@ enum ConfigureMode {
 pub struct CMakeConfigureFingerprint {
     executing_cmake_hash: HashType,
     executing_fresh_hash: HashType,
+    local_package_names: BTreeSet<String>,
     conan_toolchain_hash: HashType,
 }
 
@@ -644,8 +653,6 @@ impl CMakeConfigureFingerprint {
         use_sccache: bool,
         previous: Option<&Self>,
     ) -> Self {
-        // 包目录已体现在预设里。只有包名集合参与 Fresh 判断，遍历顺序不应触发刷新。
-        let names: BTreeSet<_> = dependencies.iter().map(|package| &package.name).collect();
         // 中断续跑可能跳过已完成的安装任务，此时沿用旧指纹，不从磁盘推断安装结果。
         let conan_toolchain_hash = config
             .conan_toolchain_hash
@@ -657,7 +664,8 @@ impl CMakeConfigureFingerprint {
                 &config.extra_options,
                 use_sccache,
             )),
-            executing_fresh_hash: hash_value(&(names, &preset.cmake_generator)),
+            executing_fresh_hash: hash_value(&(&preset.cmake_generator,)),
+            local_package_names: dependencies.iter().map(|pkg| pkg.name.clone()).collect(),
             conan_toolchain_hash,
         }
     }
@@ -679,7 +687,8 @@ impl CMakeConfigureFingerprint {
             || self.conan_toolchain_hash != old.conan_toolchain_hash
         {
             ConfigureMode::Fresh
-        } else if config.need_cmake
+        } else if self.local_package_names != old.local_package_names
+            || config.need_cmake
             || !cache_exists
             || self.executing_cmake_hash != old.executing_cmake_hash
         {
@@ -702,7 +711,8 @@ impl IncrementalTask for CMakeConfigureTask {
     ) -> anyhow::Result<(Self::Output, Self::Fingerprint)> {
         cmake_configure(
             &input.repo_config,
-            &input.dependencies,
+            &input.local_package_dirs,
+            &input.conan_package_dirs,
             last_fingerprint,
             &self.vs_dev_env,
         )
@@ -811,11 +821,11 @@ mod tests {
         let moved = make(&config, &[package("A", "other"), package("B", "b")])?;
         assert_eq!(moved.mode(previous, &config, true), Configure);
         let fewer = make(&config, &packages[..1])?;
-        assert_eq!(fewer.mode(previous, &config, true), Fresh);
-        assert_eq!(first.mode(Some(&fewer), &config, true), Fresh);
+        assert_eq!(fewer.mode(previous, &config, true), Configure);
+        assert_eq!(first.mode(Some(&fewer), &config, true), Configure);
         config.need_cmake = true;
         assert_eq!(first.mode(previous, &config, true), Configure);
-        assert_eq!(fewer.mode(previous, &config, true), Fresh);
+        assert_eq!(fewer.mode(previous, &config, true), Configure);
         config.need_cmake = false;
         config.need_cmake_fresh = true;
         assert_eq!(first.mode(None, &config, true), Fresh);
@@ -873,16 +883,13 @@ endif()
 "#,
         )?;
         fs::write(repo.join("ProbeConfig.cmake"), "")?;
-        let packages = [PackageBinding {
-            root: repo.clone(),
-            export: crate::cmake_packages::PackageExport {
-                name: "Probe".into(),
-                config: "ProbeConfig.cmake".into(),
-            },
+        let packages = [CMakePackageConfig {
+            name: "Probe".into(),
+            directory: repo.clone(),
         }];
         let env = crate::vs_dev_env::VsDevEnv::new();
-        let run = |deps: &[PackageBinding], last| {
-            cmake_configure(&config, deps, &last, &env).map(|(_, fp)| fp)
+        let run = |deps: &[CMakePackageConfig], last| {
+            cmake_configure(&config, deps, &BTreeMap::new(), &last, &env).map(|(_, fp)| fp)
         };
         let fp = run(&[], Err(anyhow::anyhow!("no history")))?;
         let fp = run(&[], Ok(fp))?;
@@ -893,9 +900,17 @@ endif()
         assert_eq!(fs::read_to_string(repo.join("runs"))?, "xx");
         let fp = run(&packages, Ok(fp))?;
         assert!(fs::read_to_string(&cache)?.contains("Probe_DIR:"));
+        let fallback = repo.join("fallback");
+        fs::create_dir(&fallback)?;
+        fs::write(fallback.join("ProbeConfig.cmake"), "set(RESTORED ON CACHE BOOL sample)")?;
+        let candidates = BTreeMap::from([("Probe".into(), vec![fallback, repo.clone()])]);
+        let (_, fp) = cmake_configure(&config, &[], &candidates, &Ok(fp), &env)?;
+        assert!(fs::read_to_string(&cache)?.contains("RESTORED:BOOL=ON"));
+        let fp = run(&packages, Ok(fp))?;
         run(&[], Ok(fp))?;
+        assert!(fs::read_to_string(&cache)?.contains("RESTORED:BOOL=ON"));
         assert!(!fs::read_to_string(&cache)?.contains("Probe_DIR:"));
-        assert_eq!(fs::read_to_string(repo.join("runs"))?, "xxxx");
+        assert_eq!(fs::read_to_string(repo.join("runs"))?, "xxxxxx");
         fs::remove_dir_all(repo)?;
         Ok(())
     }
