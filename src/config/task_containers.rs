@@ -173,11 +173,11 @@ fn local_package_dirs(roots: Vec<PackageRoot>) -> anyhow::Result<Vec<CMakePackag
     Ok(dirs.into_iter().map(|(name, directory)| CMakePackageConfig { name, directory }).collect())
 }
 
-impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
-    fn get_input(&self, repo_name: &str) -> anyhow::Result<CMakeConfigureInput> {
+impl FileConfig {
+    // 配置和缓存归一化必须覆盖同一批本地安装目录，包括传递依赖。
+    fn local_dependency_packages(&self, name: &str) -> anyhow::Result<Vec<PackageRoot>> {
         // 从 graph 获得当前节点的所有依赖项
         let graph = &self.dependency_topological_info.graph;
-        let name = repo_name;
         let start_node = graph
             .node_indices()
             .find(|&idx| graph.node_weight(idx).map(|s| s.as_str()) == Some(name))
@@ -207,8 +207,14 @@ impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
             all_dep_info.extend(cache.cmake_packages.iter().cloned());
         }
 
-        // 只覆盖参与联调的本地导出，其余包由项目和 Conan toolchain 解析。
-        let local_package_dirs = local_package_dirs(all_dep_info)?;
+        Ok(all_dep_info)
+    }
+}
+
+impl IncrementalDataContainer<CMakeConfigureTask> for FileConfig {
+    fn get_input(&self, repo_name: &str) -> anyhow::Result<CMakeConfigureInput> {
+        let name = repo_name;
+        let local_package_dirs = local_package_dirs(self.local_dependency_packages(name)?)?;
         let cache = self.get_interrupt_repo_cache(name)?.borrow();
         // 保留 Conan 图顺序，由配置任务决定使用哪个同名导出。
         let mut conan_package_dirs = BTreeMap::new();
@@ -237,9 +243,16 @@ impl DataContainer<BuildInstallTask> for FileConfig {
         let repo_cache = cache.borrow();
 
         Ok(BuildInstallInput {
-            sccache_packages: repo_cache.use_sccache.then(|| {
-                repo_cache.conan_packages.iter().flatten().map(|pkg| pkg.root.clone()).collect()
-            }),
+            sccache_packages: if repo_cache.use_sccache {
+                let mut roots: Vec<_> = self.local_dependency_packages(name)?
+                    .into_iter().map(|pkg| pkg.root).collect();
+                roots.sort();
+                roots.dedup();
+                roots.extend(repo_cache.conan_packages.iter().flatten().map(|pkg| pkg.root.clone()));
+                Some(roots)
+            } else {
+                None
+            },
             repo_path: repo_cache.repo_dir.clone(),
             build_config: self.config.clone(),
             need_install: name != self.executable.identification_name, // 可执行程序不安装，只构建
@@ -397,6 +410,41 @@ mod tests {
         save(&mut config, "app", "conan_install", output(2))?;
         assert_eq!(config.get_cmake_executor_info("app")?.conan_toolchain_hash, Some(2));
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sccache_includes_enabled_local_dependencies_and_conan() -> anyhow::Result<()> {
+        let mut config = FileConfig::default();
+        config.executable.identification_name = "app".into();
+        config.possible_dependencies.push(RepoConfig {
+            identification_name: "disabled".into(),
+            enable: false,
+            ..RepoConfig::empty()
+        });
+        let graph = &mut config.dependency_topological_info.graph;
+        let app = graph.add_node("app".into());
+        let direct = graph.add_node("direct".into());
+        let indirect = graph.add_node("indirect".into());
+        let disabled = graph.add_node("disabled".into());
+        graph.add_edge(app, direct, Default::default());
+        graph.add_edge(direct, indirect, Default::default());
+        graph.add_edge(app, disabled, Default::default());
+        let package = |name: &str| PackageRoot {
+            name: name.into(),
+            root: PathBuf::from(name).join("install"),
+            exports: Vec::new(),
+        };
+        for name in ["app", "direct", "indirect"] {
+            config.interrupt_cache.interrupt_repo_cache.insert(name.into(), RefCell::new(InterruptRepoCache {
+                use_sccache: true,
+                cmake_packages: vec![package(name)],
+                conan_packages: Some(vec![package("conan")]),
+                ..InterruptRepoCache::default()
+            }));
+        }
+        let input = <FileConfig as DataContainer<BuildInstallTask>>::get_input(&config, "app", "build_install")?;
+        assert_eq!(input.sccache_packages.unwrap(), ["direct", "indirect", "conan"].map(|name| package(name).root));
         Ok(())
     }
 
