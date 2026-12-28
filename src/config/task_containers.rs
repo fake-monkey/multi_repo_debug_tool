@@ -40,8 +40,7 @@ impl FileConfig {
         extra_cmake_configure_options.extend(repo_config.extra_cmake_configure_options.clone());
 
         Ok(CMakeConfigureInfo {
-            sccache: self.sccache.unwrap_or(true) && std::env::var_os("PATH")
-                .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("sccache.exe").is_file())),
+            sccache: self.sccache.unwrap_or(true) && crate::msbuild_sccache::executable().is_some(),
             repo_path: repo_dir.clone(),
             build_config: self.config.clone(),
             need_cmake: cache_borrow.need_cmake || need_cmake_fresh,
@@ -242,8 +241,14 @@ impl DataContainer<BuildInstallTask> for FileConfig {
         let cache = self.get_interrupt_repo_cache(name)?;
         let repo_cache = cache.borrow();
 
+        // VS reads the switch at build time, even when configure was skipped.
+        let use_sccache = if repo_cache.cmake_generator.contains("Visual Studio") {
+            self.sccache.unwrap_or(true) && crate::msbuild_sccache::executable().is_some()
+        } else {
+            repo_cache.use_sccache
+        };
         Ok(BuildInstallInput {
-            sccache_packages: if repo_cache.use_sccache {
+            sccache_packages: if use_sccache {
                 let mut roots: Vec<_> = self.local_dependency_packages(name)?
                     .into_iter().map(|pkg| pkg.root).collect();
                 roots.sort();

@@ -2,6 +2,7 @@ mod access_anyhow;
 mod build_fix;
 mod cli;
 mod cmake_build_install;
+mod msbuild_sccache;
 mod cmake_configure;
 mod cmake_presets;
 mod compile_commands;

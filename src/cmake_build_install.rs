@@ -142,6 +142,9 @@ fn build_with_auto_fix(
     let mut fixers: Vec<Box<dyn CommandErrorFixer>> = Vec::new();
     if cmake_generator.contains("Visual Studio") {
         fixers.push(Box::new(VcxprojTargetCleanFirstFixer::new(&ms_build_path)?));
+        if sccache_packages.is_some() {
+            crate::msbuild_sccache::prepare(&repo_path.join(rel_binary_prefix))?;
+        }
     }
     loop {
         if ctx.attempt >= ctx.max_attempts {
@@ -158,6 +161,9 @@ fn build_with_auto_fix(
             extra_options,
         );
         vs_dev_env.apply_to_ninja_command(cmake_generator, &mut build_cmd)?;
+        if cmake_generator.contains("Visual Studio") {
+            build_cmd.env("RepoDebugSccache", if sccache_packages.is_some() { "true" } else { "false" });
+        }
         // 每次重试都只修改本仓的子进程环境，避免并行任务串用包目录。
         if let Some(packages) = sccache_packages {
             let source = std::path::absolute(repo_path)?;
