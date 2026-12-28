@@ -163,6 +163,10 @@ fn build_with_auto_fix(
         vs_dev_env.apply_to_ninja_command(cmake_generator, &mut build_cmd)?;
         if cmake_generator.contains("Visual Studio") {
             build_cmd.env("RepoDebugSccache", if sccache_packages.is_some() { "true" } else { "false" });
+            if sccache_packages.is_some() {
+                // Direct 命中时也要让 MSBuild 记录头文件依赖，供下次增量构建使用。
+                build_cmd.env("SCCACHE_MSVC_FILE_TRACKER", "1");
+            }
         }
         // 每次重试都只修改本仓的子进程环境，避免并行任务串用包目录。
         if let Some(packages) = sccache_packages {
