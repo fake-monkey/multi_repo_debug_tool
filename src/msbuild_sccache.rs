@@ -13,7 +13,22 @@ pub fn executable() -> Option<PathBuf> {
 #[loc_context(format!("Preparing MSBuild sccache in '{}'", binary.display()))]
 pub fn prepare(binary: &Path) -> anyhow::Result<()> {
     let source = executable().ok_or_else(|| anyhow_loc!("sccache.exe missing from PATH"))?;
-    prepare_from(binary, &source)
+    prepare_from(binary, &source)?;
+    // FileTracker follows descendants. Connect or start outside MSBuild, before
+    // any tracked cl.exe can become the daemon's parent. --start-server alone
+    // fails when a previous build already has a server.
+    let output = std::process::Command::new(&source)
+        .arg("--dist-status")
+        .output()?;
+    if !output.status.success() {
+        return err_loc!(
+            "Failed to prepare sccache server with '{}': {}: {}",
+            source.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
 }
 
 #[loc_context(format!("Installing '{}' as '{}'", source.display(), binary.join("repo-debug/compiler/cl.exe").display()))]
