@@ -11,9 +11,9 @@ pub fn executable() -> Option<PathBuf> {
 }
 
 #[loc_context(format!("Preparing MSBuild sccache in '{}'", binary.display()))]
-pub fn prepare(binary: &Path) -> anyhow::Result<()> {
+pub fn prepare(binary: &Path) -> anyhow::Result<PathBuf> {
     let source = executable().ok_or_else(|| anyhow_loc!("sccache.exe missing from PATH"))?;
-    prepare_from(binary, &source)?;
+    let props = prepare_from(&std::path::absolute(binary)?, &source)?;
     // FileTracker follows descendants. Connect or start outside MSBuild, before
     // any tracked cl.exe can become the daemon's parent. --start-server alone
     // fails when a previous build already has a server.
@@ -28,11 +28,11 @@ pub fn prepare(binary: &Path) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(())
+    Ok(props)
 }
 
 #[loc_context(format!("Installing '{}' as '{}'", source.display(), binary.join("repo-debug/compiler/cl.exe").display()))]
-fn prepare_from(binary: &Path, source: &Path) -> anyhow::Result<()> {
+fn prepare_from(binary: &Path, source: &Path) -> anyhow::Result<PathBuf> {
     let dir = binary.join("repo-debug/compiler");
     fs::create_dir_all(&dir)?;
     // Concurrent builds may share a binary directory. Publish only complete files.
@@ -43,18 +43,7 @@ fn prepare_from(binary: &Path, source: &Path) -> anyhow::Result<()> {
         .write(true)
         .open(dir.join("prepare.lock"))?;
     lock.lock()?;
-    let props = binary.join("Directory.Build.props");
-    let create_props = match fs::read(&props) {
-        Ok(bytes) if bytes == PROPS.as_bytes() => false,
-        Ok(_) => {
-            return err_loc!(
-                "Existing '{}' conflicts with repo-debug sccache",
-                props.display()
-            );
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e).with_loc_context(|| format!("Reading '{}'", props.display())),
-    };
+    let props = dir.join("RepoDebugSccache.props");
     let compiler = dir.join("cl.exe");
     let bytes = fs::read(source)?;
     if !compiler.exists() || fs::read(&compiler)? != bytes {
@@ -65,15 +54,12 @@ fn prepare_from(binary: &Path, source: &Path) -> anyhow::Result<()> {
             return Err(e).with_loc_context(|| format!("Replacing '{}'", compiler.display()));
         }
     }
-    if create_props {
-        // A hard link publishes without replacing a user file created during preparation.
-        let staging = dir.join("Directory.Build.props.tmp");
+    if !props.exists() || fs::read(&props)? != PROPS.as_bytes() {
+        let staging = dir.join("RepoDebugSccache.props.tmp");
         fs::write(&staging, PROPS)?;
-        let result = fs::hard_link(&staging, &props);
-        fs::remove_file(staging)?;
-        result.with_loc_context(|| format!("Creating '{}'", props.display()))?;
+        fs::rename(&staging, &props).with_loc_context(|| format!("Publishing '{}'", props.display()))?;
     }
-    Ok(())
+    Ok(props)
 }
 
 #[cfg(test)]
@@ -88,14 +74,14 @@ mod tests {
         let props = binary.join("Directory.Build.props");
         let compiler = binary.join("repo-debug/compiler/cl.exe");
         fs::write(&source, "v1")?;
-        prepare_from(&binary, &source)?;
-        assert_eq!(fs::read_to_string(&props)?, PROPS);
+        fs::write(&props, "<Project />")?;
+        let generated = prepare_from(&binary, &source)?;
+        assert_eq!(generated, binary.join("repo-debug/compiler/RepoDebugSccache.props"));
+        assert_eq!(fs::read_to_string(&generated)?, PROPS);
         assert_eq!(fs::read_to_string(&compiler)?, "v1");
         fs::write(&source, "v2")?;
         prepare_from(&binary, &source)?;
         assert_eq!(fs::read_to_string(&compiler)?, "v2");
-        fs::write(&props, "<Project />")?;
-        assert!(prepare_from(&binary, &source).is_err());
         assert_eq!(fs::read_to_string(props)?, "<Project />");
         fs::remove_dir_all(binary)?;
         Ok(())
